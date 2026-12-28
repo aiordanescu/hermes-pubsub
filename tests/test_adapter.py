@@ -4,9 +4,11 @@ import asyncio
 import contextlib
 import json
 import logging
+import sqlite3
 import sys
 import time
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 
@@ -39,6 +41,34 @@ class Host:
                                      authorized=self.authorized)
 
 
+class Services:
+    """Hermes disposes the activation before it disconnects the old adapter."""
+
+    def __init__(self, secrets, data_dir):
+        self._secrets, self._data_dir = secrets, data_dir
+        self.disposed = False
+        self.cleanups = []
+
+    def dispose(self):
+        self.disposed = True
+        while self.cleanups:
+            self.cleanups.pop()()
+
+    def check(self):
+        if self.disposed:
+            raise RuntimeError("plugin activation has been disposed")
+
+    @property
+    def secrets(self):
+        self.check()
+        return self._secrets
+
+    @property
+    def data_dir(self):
+        self.check()
+        return self._data_dir
+
+
 @pytest.fixture
 def make(google, secrets, tmp_path, monkeypatch):
     """Factory: ``make(subscription, **extra)`` gives a transport for it."""
@@ -47,15 +77,26 @@ def make(google, secrets, tmp_path, monkeypatch):
     monkeypatch.setattr(adapter, "BACKOFF_SECONDS", (0.1,))
     monkeypatch.setattr(adapter, "SEND_RETRY_SECONDS", (0.1,))
     adapter._hooks_run.clear()
+    profiles = []
 
-    def build(subscription, more_secrets=None, folder="data", **extra):
-        services = SimpleNamespace(secrets={**secrets, **(more_secrets or {})}, data_dir=tmp_path / folder)
-        one = adapter.PubsubTransport(services, PlatformSettings(enabled=True, extra={"subscription": subscription, **extra}))
+    def profile(subscription, more_secrets=None, folder="data", **extra):
+        services = Services({**secrets, **(more_secrets or {})}, tmp_path / folder)
+        return services, PlatformSettings(enabled=True, extra={"subscription": subscription, **extra})
+
+    def build(*args, **kwargs):
+        services, platform = profile(*args, **kwargs)
+        profiles.append(services)
+        if adapter.plugin.initializer:
+            adapter.plugin.initializer(SimpleNamespace(services=services, on_cleanup=services.cleanups.append))
+        one = adapter.PubsubTransport(services, platform)
+        one.profile = services
         one.REPLY_RETRY_SECONDS, one.SETTLE_SECONDS = (), 0
         return one
 
-    build.folder = tmp_path
+    build.profile = profile
     yield build
+    for services in profiles:
+        services.dispose()
     adapter._TURNS.clear()
 
 
@@ -79,7 +120,7 @@ def hook(name, adapter, conversation="c", **event):
     if name == "start":
         event = {"is_first_turn": True, **event}
     origin = SimpleNamespace(platform="pubsub", chat_id=adapter._name, thread_id=conversation)
-    context = SimpleNamespace(session=SimpleNamespace(origin=origin), services=adapter._services)
+    context = SimpleNamespace(session=SimpleNamespace(origin=origin), services=adapter.profile)
     return function(context, kind(**{"platform": "pubsub", "turn_id": "t-1", **event}))
 
 
@@ -95,14 +136,14 @@ def finished(adapter, request_id, text="hello"):
     adapter._store.finish(request_id, reply_record(request_id, "c", text=text))
 
 
-def brain(adapter, *steps):
+def brain(adapter, *steps, **fields):
     """What Hermes does with one message. ``steps`` are hook names, and texts it sends as the final reply."""
     async def run(message):
         async def work():
             await adapter.processing_started(message.chat_id, message.message_id)
             for step in steps:
                 if isinstance(step, str):
-                    await adapter.send(final(message, step))
+                    await adapter.send(final(message, step, **fields))
                 else:
                     name, event = step
                     await asyncio.to_thread(hook, name, adapter, message.thread_id, **event)
@@ -290,16 +331,16 @@ def test_each_service_reuses_its_own_token_and_renews_it_early(google, monkeypat
     sub, collection = google.subscription(), google.collection()
     client = cloud.Cloud(cloud.read_key(json.dumps(google.key)), "pubsub.googleapis.com")
     try:
-        for age in (0, 60, 55 * 60):
+        for age in (0, 60, 55 * 60, 54 * 60):
             signing_clock(monkeypatch, start + age)
             client.describe(sub)
             client.create_document(collection, str(age), {"text": "hi"}, 0)
     finally:
         client.close()
     assert set(google.tokens) == {"https://pubsub.googleapis.com/", "https://firestore.googleapis.com/"}
-    for audience, (first, second, renewed) in google.tokens.items():
-        assert first == second and renewed != first
-        for token, issued in ((first, start), (renewed, start + 55 * 60)):
+    for audience, (first, second, renewed, earlier) in google.tokens.items():
+        assert first == second and renewed != first and earlier != renewed
+        for token, issued in ((first, start), (renewed, start + 55 * 60), (earlier, start + 54 * 60)):
             assert jwt.decode_header(token)["kid"] == google.key["private_key_id"]
             assert jwt.decode(token, verify=False) == {
                 "iss": google.key["client_email"], "sub": google.key["client_email"], "aud": audience,
@@ -501,11 +542,9 @@ def test_disconnect_is_prompt(google, make, state):
 
 def test_disconnect_does_not_wait_for_what_only_waits(google, make):
     """Hermes turned the first one away, and the others are in line behind it."""
-    from pubsub import adapter as module
-
     async def run():
         adapter = make(google.subscription())
-        module._hooks_run.set()
+        hook("start", adapter)
         host = Host(brain=brain(adapter, "private notice"))
         assert await host.connect(adapter)
         for number in range(3):
@@ -722,21 +761,53 @@ def test_what_is_over_the_limit_stays_with_google(google, make):
     asyncio.run(run())
 
 
-def test_a_request_hermes_turns_away_is_tried_again_here(google, make):
-    """While Hermes shuts down it answers with a notice. The message is not given back, only tried again."""
-    from pubsub import adapter as module
+# What Hermes says when it never started a message.
+NOTICES = {
+    "stopped": "Stopped before this turn started. Your message was not processed.",
+    "other process": "Stopped waiting for another Hermes process on this session. Your message was not processed.",
+    "limit": "Hermes is at the active session limit (2/2). Held by: cli, oldest 3m ago. "
+             "Try again when another session finishes.",
+    "paused": "⏸️ Hermes is paused (maintenance). New work is on hold; run `hermes resume` to pick things back up."}
+
+
+@pytest.mark.parametrize("refusal", [*NOTICES, "store"])
+def test_only_a_definite_refusal_gets_a_new_message_id(google, make, refusal):
+    """Hermes remembers the refused id. The next attempt times out, so only that id may be repeated."""
+    from hermes_sdk.platform import Media
 
     async def run():
         adapter = make(google.subscription(), reply_collection=google.collection())
-        adapter.TURNED_AWAY_SECONDS = (0.5,)
-        module._hooks_run.set()
-        away, good, host = brain(adapter, "The gateway is restarting"), works(adapter), Host()
+        adapter.START_SECONDS, adapter.TURNED_AWAY_SECONDS = 0.1, (0.05,)
+        hook("start", adapter)
+        host, receipts, working = Host(), [], []
 
-        async def first_away(message):
-            await (away if len(host.messages) == 1 else good)(message)
-        host.brain = first_away
+        async def dispatch(message):
+            if len(host.messages) == 2:
+                return
+            await adapter.processing_started(message.chat_id, message.message_id)
+            if len(host.messages) == 1:
+                if refusal == "store":
+                    with patch.object(adapter._store, "claim", side_effect=sqlite3.OperationalError()):
+                        hook("start", adapter)
+                else:
+                    await adapter.send(final(message, NOTICES[refusal]))
+            else:
+                await adapter.processing_finished(message.chat_id, "r-1", "cancelled")  # a late callback
+                working.append(adapter._open_turns()[0].working)
+                hook("start", adapter)
+                hook("reply", adapter, assistant_response="Yes.")
+                hook("end", adapter)
+                receipts.append(await adapter.send(final(host.messages[0], "stale")))
+                receipts.append(await adapter.send(final(message, "Yes.")))
+                receipts.append(await adapter.send(final(message, payload=Media("document", "file.pdf"))))
+            await adapter.processing_finished(message.chat_id, message.message_id, "success")
+        host.brain = dispatch
         item = await one_request(google, adapter, host)
-        assert (item["text"], len(host.messages)) == ("Yes.", 2)
+        first, retry, timeout = [m.message_id for m in host.messages]
+        assert first == "r-1" and retry.startswith("r-1:") and timeout == retry
+        assert working == [True] and not receipts[0].success
+        assert [r.message_id for r in receipts[1:]] == [retry, retry]
+        assert (item["request_id"], item["text"]) == ("r-1", "Yes.")
         assert "ModifyAckDeadline" not in google.calls
     asyncio.run(run())
 
@@ -745,20 +816,52 @@ def test_a_request_hermes_turns_away_is_tried_again_here(google, make):
 def test_a_request_that_never_runs_gets_an_outcome(google, make, hooks_run, before, dispatches):
     """After a few attempts, counted across restarts. At once when no hook ever ran here, because then another
     Hermes may have done it."""
-    from pubsub import adapter as module
-
     async def run():
         adapter = make(google.subscription(), reply_collection=google.collection())
         adapter.TURNED_AWAY_SECONDS, adapter.MAX_ATTEMPTS = (0.1,), 3
         if hooks_run:
-            module._hooks_run.set()
+            hook("start", adapter, platform="telegram")  # a turn of any platform counts
         adapter._store.open()
         for _ in range(before):
             adapter._store.attempt("r-1")
-        host = Host(brain=brain(adapter, "private notice"))
+        notice = "private notice" if hooks_run else NOTICES["limit"]  # which can come from a proxy too
+        host = Host(brain=brain(adapter, notice))
         item = await one_request(google, adapter, host)
         assert (item["status"], item["error"]["code"]) == ("error", "not_run")
-        assert "private" not in str(item) and len(host.messages) == dispatches
+        assert item["text"] == "" and "private" not in str(item) and len(host.messages) == dispatches
+    asyncio.run(run())
+
+
+def test_a_proxied_profile_does_not_retry_after_another_profiles_turn(google, make):
+    async def run():
+        sub = google.subscription()
+        local = make(sub, folder="local", reply_collection=google.collection())
+        remote = make(sub, folder="remote", reply_collection=google.collection())
+        remote.TURNED_AWAY_SECONDS, remote.MAX_ATTEMPTS = (0.05,), 2
+        assert (await one_request(google, local, Host(brain=works(local))))["text"] == "Yes."
+        host = Host(brain=brain(remote, "from another Hermes"))
+        item = await one_request(google, remote, host)
+        assert item["error"]["code"] == "not_run" and len(host.messages) == 1
+    asyncio.run(run())
+
+
+def test_a_failed_reload_cannot_hold_messages_forever(google, make):
+    async def run():
+        sub, docs = google.subscription(), google.collection()
+        adapter, host = make(sub, reply_collection=docs), Host()
+        adapter.START_SECONDS, adapter.TURNED_AWAY_SECONDS, adapter.MAX_ATTEMPTS = 0.4, (0.05,), 2
+        async with connected(adapter, host):
+            adapter.profile.dispose()
+            google.put(sub, text="hi", request_id="retry", conversation_id="a")
+            google.put(sub, text="hi", request_id="late", conversation_id="b", expires_at=time.time() + 0.25)
+            stop = google.put(sub, text="hi", request_id="stop", conversation_id="c")
+            await until(lambda: stop in adapter._held and adapter._held[stop].waiting, 2)
+            google.put(sub, cancel="stop", conversation_id="c")
+            await until(lambda: google.document(docs, "retry") and not google.left(sub), 4)
+            assert google.document(docs, "retry")["error"]["code"] == "not_run"
+            assert google.document(docs, "late")["status"] == "expired"
+            assert google.document(docs, "stop")["error"]["code"] == "cancelled"
+            assert not host.messages
     asyncio.run(run())
 
 
@@ -768,10 +871,42 @@ def test_a_dispatch_error_is_not_the_end_of_a_request(google, make):
         adapter.TURNED_AWAY_SECONDS, adapter.MAX_ATTEMPTS = (0.1,), 2
 
         async def broken(message):
+            make(adapter._settings.subscription)  # a reload during a failed dispatch is still safe to retry
             raise RuntimeError("private detail")
         host = Host(brain=broken)
         item = await one_request(google, adapter, host)
         assert item["error"]["code"] == "not_run" and "private detail" not in str(item) and len(host.messages) == 2
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("reloaded", [False, True], ids=["disabled", "reloaded"])
+def test_a_turn_processed_without_hooks_during_reload_is_never_repeated(google, make, reloaded):
+    async def run():
+        sub = google.subscription()
+        adapter = make(sub, reply_collection=google.collection())
+        adapter.START_SECONDS, adapter.TURNED_AWAY_SECONDS, adapter.MAX_ATTEMPTS = 0.2, (0.1,), 2
+
+        async def without_hooks(message):
+            await adapter.processing_started(message.chat_id, message.message_id)
+            adapter.profile.dispose()
+            if reloaded:
+                make(sub)
+                await adapter.send(final(message, "private text"))
+            await adapter.processing_finished(message.chat_id, message.message_id, "success")
+        host = Host(brain=without_hooks)
+        item = await one_request(google, adapter, host)
+        assert item["error"]["code"] == "interrupted" and "private text" not in str(item)
+        assert len(host.messages) == 1 and adapter._store.known("r-1")
+    asyncio.run(run())
+
+
+def test_an_old_cleanup_cannot_disable_the_new_activation(google, make):
+    async def run():
+        sub = google.subscription()
+        old = make(sub)
+        new = make(sub, reply_collection=google.collection())
+        old.profile.dispose()
+        assert (await one_request(google, new, Host(brain=works(new))))["text"] == "Yes."
     asyncio.run(run())
 
 
@@ -862,6 +997,140 @@ def test_a_disconnect_gives_back_what_did_not_begin_and_reports_what_did(google,
     asyncio.run(run())
 
 
+@pytest.mark.parametrize("answer", ["The answer from there.", NOTICES["limit"]])
+def test_an_answer_from_another_profile_does_not_free_the_message_id(google, make, answer):
+    """A route can lead to a profile without this plugin. The model ran there, whatever it answered, and only the
+    same id makes Hermes ignore the next attempt."""
+    async def run():
+        adapter = make(google.subscription(), reply_collection=google.collection())
+        adapter.TURNED_AWAY_SECONDS, adapter.MAX_ATTEMPTS = (0.05,), 3
+        hook("start", adapter)
+        host = Host(brain=brain(adapter, answer, metadata={"notify": True, "hermes_profile": "other"}))
+        item = await one_request(google, adapter, host)
+        assert item["error"]["code"] == "not_run"
+        assert [message.message_id for message in host.messages] == ["r-1"] * 3
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("when", ["dispatched", "timeout", "answered", "refused"])
+def test_redelivery_to_a_replacement_in_the_same_process(google, make, when):
+    notice = {"answered": "from another profile", "refused": NOTICES["stopped"]}.get(when)
+
+    async def run():
+        sub, docs = google.subscription(), google.collection()
+        old = make(sub, reply_collection=docs)
+        old.START_SECONDS = 0.1 if when == "timeout" else 10
+        hook("start", old)
+        host = Host(brain=brain(old, notice) if notice else None)
+        async with connected(old, host):
+            message = google.put(sub, text="hi", request_id="r-1", conversation_id="c")
+            await until(lambda: host.messages if when == "dispatched" else old._paused_until)
+            old.profile.dispose()
+        assert google.given_back == [message] and not old._store.known("r-1")
+        replacement = make(sub, reply_collection=docs)
+        host = Host(brain=works(replacement))
+        async with connected(replacement, host):
+            await until(lambda: google.document(docs, "r-1"), 3)
+            item = google.document(docs, "r-1")
+            if when == "refused":
+                assert item["text"] == "Yes." and host.messages[0].message_id.startswith("r-1:")
+            else:
+                assert not host.messages and item["error"]["code"] == "interrupted"
+            assert replacement._store.known("r-1") and not google.left(sub)
+    asyncio.run(run())
+
+
+def test_reload_with_a_running_request_a_waiting_message_and_an_unsent_reply(google, make):
+    from hermes_sdk.platform import Outbound
+
+    async def run():
+        sub, replies = google.subscription(), google.topic("replies")
+        settings = {"reply_topic": replies, "targets": {"door": {"topic": google.topic("door")}}}
+        adapter = make(sub, **settings)
+        host = Host(brain=works(adapter, "stored"))
+        assert await host.connect(adapter)
+        google.fail("UNAVAILABLE", "Publish")
+        google.put(sub, text="hi", request_id="r-done")
+        await until(lambda: google.calls.count("Publish") >= 2 and not adapter._sending)
+        assert adapter._store.unsent() == ["r-done"]
+
+        async def begin(message):
+            await adapter.processing_started(message.chat_id, message.message_id)
+            await asyncio.to_thread(hook, "start", adapter, message.thread_id)
+        host.brain = begin
+        google.put(sub, text="hi", request_id="r-running", conversation_id="c")
+        await until(lambda: adapter._store.running() and not google.left(sub))
+        waiting = google.put(sub, text="hi", request_id="r-waiting", conversation_id="c")
+        await until(lambda: waiting in adapter._held and adapter._held[waiting].waiting)
+
+        adapter.profile.dispose()
+        google.fail()
+        channel = adapter._cloud._channel
+        with patch.object(channel, "close", wraps=channel.close) as close:
+            await adapter.disconnect()
+            close.assert_called_once()
+        assert not adapter._open_turns() and not adapter._store.running()
+        assert google.given_back == [waiting] and not adapter._store.known("r-waiting")
+        (record, _), = google.published[replies]
+        assert (record["request_id"], record["error"]["code"]) == ("r-running", "interrupted")
+        assert adapter._store.unsent() == ["r-done"]
+        assert not (await adapter.send(Outbound("door", "too late"))).success
+
+        replacement = make(sub, **settings)
+        host = Host(brain=works(replacement, "waited"))
+        async with connected(replacement, host):
+            await until(lambda: not google.left(sub) and len(google.published[replies]) == 3)
+            await until(lambda: not replacement._store.unsent())
+        assert [message.message_id for message in host.messages] == ["r-waiting"]
+        assert sorted((r["request_id"], r["text"]) for r, _ in google.published[replies][1:]) == [
+            ("r-done", "stored"), ("r-waiting", "waited")]
+    asyncio.run(run())
+
+
+def test_a_scheduled_message_after_disposal(google, make):
+    from hermes_sdk.platform import Outbound
+
+    async def run():
+        topic = google.topic("door")
+        adapter = make(google.subscription(), targets={"door": {"topic": topic}})
+        async with connected(adapter, Host()):
+            adapter.profile.dispose()
+            receipt = await adapter.send(Outbound("door", "Still here."))
+            assert receipt.success and google.published[topic][0][0]["text"] == "Still here."
+            google.fail("PERMISSION_DENIED", "Publish")
+            receipt = await adapter.send(Outbound("door", "Nobody hears this."))
+            assert not receipt.success and "PERMISSION_DENIED" in receipt.error
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("report, expected", [
+    (None, "Yes."), ({"failed": True}, "agent_failed"), ({"turn_id": "another"}, "interrupted")],
+    ids=["already-ended", "failed-during-reload", "unrelated-report"])
+def test_the_final_send_can_finish_after_disposal(google, make, report, expected):
+    async def run():
+        sub, docs = google.subscription(), google.collection()
+        adapter = make(sub, reply_collection=docs)
+        host = Host()
+        async with connected(adapter, host):
+            google.put(sub, text="hi", request_id="r-1", conversation_id="c")
+            await until(lambda: host.messages)
+            message, = host.messages
+            await adapter.processing_started(message.chat_id, message.message_id)
+            assert hook("start", adapter) is None
+            hook("reply", adapter, assistant_response="Yes.")
+            if report is None:
+                hook("end", adapter)
+            adapter.profile.dispose()
+            if report is not None:
+                hook("end", make(sub), **report)
+            assert (await adapter.send(final(message, "Yes."))).success
+            await adapter.processing_finished(message.chat_id, message.message_id, "success")
+            await until(lambda: google.document(docs, "r-1"))
+            record = google.document(docs, "r-1")
+            assert (record["text"] or record["error"]["code"]) == expected
+    asyncio.run(run())
+
+
 def test_only_the_final_reply_of_an_open_request_is_taken(google, make):
     from hermes_sdk.platform import ApprovalCard, Media
     from pubsub import adapter as module
@@ -883,7 +1152,7 @@ def test_only_the_final_reply_of_an_open_request_is_taken(google, make):
         assert turn.final is None
         assert (await adapter.send(final(asked, "this"))).success and turn.final == "this"
         assert (await adapter.send(final(asked, payload=Media("document", "/tmp/a.pdf")))).success
-        assert turn.attachments == ["/tmp/a.pdf"]
+        assert turn.attachments == [("/tmp/a.pdf", "")]
         assert (await adapter.send(final(asked, payload=ApprovalCard("k", "1", ()), interim=True))).success
         await asyncio.gather(*adapter._denials)
         denial, = host.messages
@@ -894,7 +1163,7 @@ def test_only_the_final_reply_of_an_open_request_is_taken(google, make):
 
 def opened(module, adapter, request):
     turn = module._Turn(request, adapter._store)
-    module._TURNS[str(adapter._services.data_dir), adapter._name, request.conversation_id] = turn
+    module._TURNS[str(adapter.profile.data_dir), adapter._name, request.conversation_id] = turn
     return turn
 
 
@@ -928,10 +1197,11 @@ def test_the_last_check_before_the_model(google, make):
         assert hook("start", adapter) is not None  # no open request
         turn = opened(module, adapter, Request("r-1", "c", "hi", expires_at=time.time() + 60))
         assert hook("start", adapter, turn_id="t-1") is None and turn.began and adapter._store.known("r-1")
+        hook("reply", adapter, assistant_response="earlier attempt")
         assert hook("start", adapter, turn_id="t-2") is None  # Hermes started the same request over
         hook("reply", adapter, turn_id="t-1", assistant_response="old")
         hook("end", adapter, turn_id="t-1", failed=True)
-        assert (turn.answer, turn.ended) == ("", None)
+        assert (turn.answer, turn.ended) == (None, None)
         turn.close()
         assert hook("start", adapter) is not None
         turn = opened(module, adapter, Request("r-1", "c", "hi"))
@@ -945,19 +1215,56 @@ def test_the_last_check_before_the_model(google, make):
     asyncio.run(run())
 
 
+def test_a_restarted_turn_cannot_publish_the_previous_answer(google, make):
+    async def run():
+        adapter = make(google.subscription(), reply_collection=google.collection())
+        host = Host(brain=brain(adapter, ("start", {}), ("reply", {"assistant_response": "old"}),
+                                ("start", {"turn_id": "new"}), ("end", {"turn_id": "new"}), "Reasoning: old"))
+        item = await one_request(google, adapter, host)
+        assert not item["text"] and item["error"]["code"] == "interrupted"
+    asyncio.run(run())
+
+
+def test_a_runtime_that_returns_before_the_finalizer(google, make):
+    async def run():
+        sub, docs = google.subscription(), google.collection()
+        adapter, host = make(sub, reply_collection=docs), Host()
+        async with connected(adapter, host):
+            for number, (text, flags, expected) in enumerate([
+                    ("answer", {"completed": True}, "answer"), ("", {"completed": True}, "empty_reply"),
+                    ("failure", {"failed": True}, "agent_failed"), ("partial", {"interrupted": True}, "interrupted")]):
+                end = {"turn_exit_reason": "early_return", **flags}
+                host.brain = brain(adapter, ("start", {}), ("end", end), text)
+                request_id = f"early-{number}"
+                google.put(sub, text="hi", request_id=request_id)
+                await until(lambda: google.document(docs, request_id))
+                item = google.document(docs, request_id)
+                assert (item["text"] or item["error"]["code"]) == expected
+    asyncio.run(run())
+
+
 REPORT = "See /tmp/r.pdf and ![x](https://example.com/a.png) now."
 
 
 @pytest.mark.parametrize("fields, expected", [
     ({"ended": {}, "answer": "Yes.", "final": "Yes."}, ("Yes.", "")),
+    ({"ended": {}, "final": "Reasoning: hm\n\nYes."}, ("", "interrupted")),
+    ({"ended": {}, "answer": "", "final": "Reasoning: hm"}, ("", "empty_reply")),
+    ({"ended": {}}, ("", "empty_reply")),
     ({"ended": {}, "answer": "Yes.", "final": "Reasoning: hm\n\nYes.\n\n_fake, 2 s_"}, ("Yes.", "")),
     ({"ended": {}, "answer": "key sk-1", "final": "key ***"}, ("key ***", "")),  # Hermes redacted it
     ({"ended": {}, "answer": "NO_REPLY"}, ("", "empty_reply")),
     ({"ended": {}, "answer": REPORT, "final": "See  and  now.",
-      "attachments": ["https://example.com/a.png", "/tmp/r.pdf"]}, (REPORT, "")),
+      "attachments": [("https://example.com/a.png", "x"), ("/tmp/r.pdf", "")]}, (REPORT, "")),
     ({"ended": {}, "answer": "key sk-1 in /tmp/r.pdf", "final": "key *** in",
-      "attachments": ["/tmp/r.pdf"]}, ("key *** in\n/tmp/r.pdf", "")),
-    ({"ended": {}, "answer": "MEDIA:/tmp/r.pdf", "attachments": ["/tmp/r.pdf"]}, ("/tmp/r.pdf", "")),
+      "attachments": [("/tmp/r.pdf", "")]}, ("key *** in\n/tmp/r.pdf", "")),
+    ({"ended": {}, "answer": "MEDIA:/tmp/r.pdf", "attachments": [("/tmp/r.pdf", "")]}, ("/tmp/r.pdf", "")),
+    ({"ended": {}, "answer": "Look: ![key sk-1](/a.png)", "final": "Look:",
+      "attachments": [("/a.png", "key ***")]}, ("Look:\nkey *** /a.png", "")),
+    # Hermes cut the path out of the final reply, and there was no reply_ready.
+    ({"ended": {"turn_exit_reason": "early_return"}, "final": "Here it is:", "attachments": [("/tmp/r.pdf", "")]},
+     ("Here it is:\n/tmp/r.pdf", "")),
+    ({"ended": {"turn_exit_reason": "early_return"}, "attachments": [("/tmp/r.pdf", "")]}, ("/tmp/r.pdf", "")),
     ({"ended": {"failed": True}, "final": "Sorry, the provider failed"}, ("", "agent_failed")),
     ({"ended": {"interrupted": True}, "final": "partial"}, ("", "interrupted")),
     ({"stopped": True, "ended": {}, "answer": "Yes.", "final": "Yes."}, ("", "interrupted")),
@@ -976,6 +1283,29 @@ def test_outcome(google, make, fields, expected):
             turn.ended = TurnEnded(**fields["ended"])
         return make(google.subscription())._outcome(turn)
     assert asyncio.run(run()) == expected
+
+
+@pytest.mark.parametrize("display", ["{}", "Reasoning: hm\n\n{}\n\n_fake, 2 s_"])
+def test_links_and_files_go_back_into_the_answer(tmp_path, display):
+    """With Hermes' own code for cutting them out. What it hid stays hidden, also in the label of an image."""
+    from agent.redact import redact_sensitive_text
+    from gateway.platforms.base import BasePlatformAdapter as Hermes
+    from pubsub.messages import with_attachments
+    path, image = tmp_path / "r.pdf", "https://example.com/a.png"
+    path.write_bytes(b"x")
+    secrets = "sk-proj-" + "aB3dE5gH7jK9mN1pQ3sT5vW7xY9z" * 2, '{"password": "!@#%^&()-+"}'
+    for label in ("the report", *secrets):
+        for answer in (f"See ![{label}]({image}) now.", f"![{label}]({image})", f"![Sales]({image}) ![{label}]({image})",
+                       f"{label} is in {path}.", f"{label} ![]({image})", f"See [{label}]({path}).", f"{label} MEDIA:{path}"):
+            media, final = Hermes.extract_media(display.format(redact_sensitive_text(answer, force=True)))
+            images, final = Hermes.extract_images(final)
+            files, final = Hermes.extract_local_files(final)
+            result = with_attachments(answer, final, [*images, *((name, "") for name in (*dict(media), *files))])
+            assert (image if image in answer else str(path)) in result and (label not in result or label == "the report")
+            if display == "{}":
+                assert ("Sales" in result) == ("Sales" in answer)
+                if label == "the report" and f"]({path})" not in answer:
+                    assert result == answer.replace("MEDIA:", "")
 
 
 # -- Replies ------------------------------------------------------------------
@@ -1137,8 +1467,9 @@ def test_large_requests_arrive_whole(google, make):
 def outbound(make, message, more_secrets=None, **extra):
     """Send one message the way Hermes does without a gateway."""
     from pubsub import adapter
-    one = make(extra.pop("subscription", "projects/test-project/subscriptions/requests"), more_secrets, **extra)
-    return asyncio.run(adapter._send_outbound(one._services, message, one._platform))
+    services, platform = make.profile(extra.pop("subscription", "projects/test-project/subscriptions/requests"),
+                                      more_secrets, **extra)
+    return asyncio.run(adapter._send_outbound(services, message, platform))
 
 
 def test_a_message_of_its_own(google, make):

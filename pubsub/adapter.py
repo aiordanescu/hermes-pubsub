@@ -23,13 +23,16 @@ import logging
 import random
 import re
 import sqlite3
+import sys
 import threading
 import time
+import types
+import uuid
 from collections.abc import Callable
 from typing import Any, Optional
 from weakref import WeakValueDictionary
 
-from hermes_sdk import HookContext, Plugin, Services, turn as turn_hooks
+from hermes_sdk import HookContext, Plugin, Services, SetupContext, turn as turn_hooks
 from hermes_sdk.hooks import BlockTurn, TurnEnded, TurnInput, TurnReply
 from hermes_sdk.platform import (
     ApprovalCard, Authorized, ChatInfo, Dispatch, Inbound, Media, Outbound, Platform, PlatformDashboard,
@@ -51,6 +54,14 @@ SEND_RETRY_SECONDS = (1, 3)
 # Google keeps a message for at most 31 days. An older one is a replay, and its id may be forgotten here (store.py).
 MAX_AGE_SECONDS = 31 * 86_400
 
+# Hermes' final replies to a message it never started. After any other reply without a hook call the request may have
+# run where our hooks don't, for example in another profile.
+NEVER_STARTED = re.compile(
+    r"Stopped (before this turn started|waiting for another Hermes process on this session)\. "
+    r"Your message was not processed\."
+    r"|Hermes is at the active session limit \(\d+/\d+\)\. .*Try again when another session finishes\."
+    r"|\S+ Hermes is paused.*\. New work is on hold; run `hermes resume` to pick things back up\.", re.DOTALL)
+
 PLATFORM_HINT = (
     "You are answering a request that arrived through Google Cloud Pub/Sub. Only your final answer is returned, "
     "once, as text without attachments. Nobody can answer a question or approve a command during this turn, and "
@@ -66,24 +77,27 @@ DENY_REASON = "This request came through Pub/Sub, so nobody can approve commands
 class _Turn:
     """One request while Hermes has it. Hooks fill it in from worker threads, the transport from the loop."""
 
-    def __init__(self, request: Request, store: RequestStore):
+    def __init__(self, request: Request, store: RequestStore, message_id: Optional[str] = None):
         self.request = request
+        self.message_id = message_id or request.request_id  # Hermes' id for this attempt
         self._store = store
         self._loop = asyncio.get_running_loop()
         self._changed = asyncio.Event()
         self._lock = threading.Lock()  # begin() against close()
         self.closed = False
         self.working = False  # between processing_started and processing_finished
+        self.processed = False  # processing_finished, even if no hook ran
         self.began = False  # claimed, the model may have been called
         self.stopped = False
         self.cancelled = False  # by a cancel message
-        self.turned_away = False  # Hermes answered without starting a turn, for example while it shuts down
+        self.turned_away = False  # a final reply without a claim: a notice, or an answer from where our hooks don't run
+        self.never_started = False  # Hermes said so
         self.problem = ""  # why begin() refused: expired, duplicate, store
         self.turn_id: Optional[str] = None
         self.ended: Optional[TurnEnded] = None  # Hermes' own verdict
-        self.answer = ""  # the model's final text
+        self.answer: Optional[str] = None  # the model's final text, before display settings
         self.final: Optional[str] = None  # what Hermes sent as the final reply
-        self.attachments: list[str] = []  # links and paths Hermes cut out of the final reply
+        self.attachments: list[tuple[str, str]] = []  # links and paths Hermes cut out of the final reply
 
     def signal(self) -> None:
         with contextlib.suppress(RuntimeError):  # the loop is closed
@@ -115,7 +129,7 @@ class _Turn:
                         self.problem = "store"
             if not self.problem:
                 self.began = self.working = True
-            self.turn_id, self.ended = turn_id, None
+            self.turn_id, self.answer, self.ended = turn_id, None, None
         self.signal()
         return self.began
 
@@ -133,15 +147,25 @@ class _Held:
         self.message_id = message_id
         self.request = request
         self.known = False  # its request was claimed before
+        self.dispatched = False  # Hermes may still have it, even during a retry delay
         self.waiting = False  # nothing happens to it at the moment
         self.task: Optional[asyncio.Task] = None
 
 
+# Hermes can reimport the hooks and keep the old adapter. Share their state across imports, outside the plugin
+# package. Raise the version if the maps or _Turn change incompatibly.
+_RUNTIME = "_hermes_pubsub_runtime_v1"
+_shared = vars(sys.modules.setdefault(_RUNTIME, types.ModuleType(_RUNTIME)))
+_live: dict[str, object] = _shared.setdefault("live", {})
+_live_lock = _shared.setdefault("lock", threading.Lock())
 # (profile's data folder, subscription name, conversation) -> its one open request, shared by the transport and the
 # hooks. The folder is in it because a gateway can serve several profiles, whose subscriptions may have the same name.
-_TURNS: dict[tuple[str, str, str], _Turn] = {}
-# Whether Hermes calls this plugin's hooks here. It does not in gateway proxy mode, where another Hermes works.
-_hooks_run = threading.Event()
+_TURNS: dict[tuple[str, str, str], _Turn] = _shared.setdefault("turns", {})
+# (folder, subscription, request id) -> the next Hermes message id, or None if another attempt is unsafe.
+_next_ids: dict[tuple[str, str, str], Optional[str]] = _shared.setdefault("next_ids", {})
+# The data folders of the profiles whose turns call our hooks, on any platform. In a profile in proxy mode another
+# Hermes does the work, and no hook runs here.
+_hooks_run: set[str] = _shared.setdefault("hooks_run", set())
 
 
 # -- Messages of the agent's own ----------------------------------------------
@@ -153,15 +177,22 @@ def _parse_target(ref: str) -> Optional[tuple[str, Optional[str]]]:
 
 
 async def _send_outbound(services: Services, message: Outbound, platform: PlatformSettings) -> Receipt:
-    """Publish one message to a target. Also runs without a gateway, for example for ``hermes send``."""
-    def refuse(why: str) -> Receipt:
-        return Receipt(success=False, permanent=True, error=why)
-
+    """Send without a gateway, for example for ``hermes send``."""
     try:
         settings = read_settings(platform.extra)
         key = read_key(services.secrets.get(KEY))
     except ValueError as exc:
-        return refuse(f"Pub/Sub: {exc}")
+        return Receipt(success=False, permanent=True, error=f"Pub/Sub: {exc}")
+    except RuntimeError:
+        return Receipt(success=False, error="Pub/Sub profile is no longer available")
+    return await _publish_outbound(message, settings, key)
+
+
+async def _publish_outbound(message: Outbound, settings: Settings, key: dict[str, str]) -> Receipt:
+    """Publish one message to a target."""
+    def refuse(why: str) -> Receipt:
+        return Receipt(success=False, permanent=True, error=why)
+
     target = settings.targets.get(message.chat_id)
     if target is None:
         names = ", ".join(f"pubsub:{name}" for name in settings.targets) or "none"
@@ -216,18 +247,23 @@ class PubsubTransport:
     GIVE_BACK_SECONDS = 1
 
     def __init__(self, services: Services, platform: PlatformSettings):
-        self._services, self._platform = services, platform
+        # On reload Hermes disposes these services before it drains and disconnects the adapter.
+        folder = services.data_dir
         self._settings, self._key, self._config_error = Settings(), {}, ""
         try:
             self._settings = read_settings(platform.extra)
             if not self._settings.subscription:
                 raise ValueError("subscription is not set")
             self._key = read_key(services.secrets.get(KEY))
+            # In proxy mode another Hermes runs the turns, without our hooks to tell an answer from a failure.
+            if (services.secrets.get("GATEWAY_PROXY_URL") or "").strip():
+                self._config_error = "Pub/Sub does not work in gateway proxy mode"
         except ValueError as exc:
             self._config_error = f"Pub/Sub: {exc}"
         self._name = self._settings.name
+        self._scope = (str(folder), self._name)
         self._replies = bool(self._settings.reply_topic or self._settings.reply_collection)
-        self._store = RequestStore(services.data_dir)
+        self._store = RequestStore(folder)
         self._cloud: Optional[Cloud] = None
         self._stream: Optional[Stream] = None
         self._dispatch: Optional[Dispatch] = None
@@ -250,9 +286,6 @@ class PubsubTransport:
         self._dispatch, self._report_failure = dispatch, report_failure
         if self._config_error:
             return await self._refuse(self._config_error, retryable=False)
-        # Another Hermes would run the turns, and its hooks, which tell an answer from a failure, are not here.
-        if (self._services.secrets.get("GATEWAY_PROXY_URL") or "").strip():
-            return await self._refuse("Pub/Sub does not work in gateway proxy mode", retryable=False)
         # Checked here so that a missing allowlist entry leaves the messages where they are.
         if not await authorized(self._name, "dm", self._name):
             return await self._refuse(f"Subscription {self._name!r} is not in PUBSUB_ALLOWED_USERS", retryable=False)
@@ -334,6 +367,10 @@ class PubsubTransport:
             _, late = await asyncio.wait(self._tasks, timeout=self.CLOSE_SECONDS)
             for task in late:  # its outcome is in the store or is reported at the next start
                 task.cancel()
+        for held in self._held.values():
+            if held.dispatched:
+                # This process may still start it. After a real restart the redelivery can run normally.
+                _next_ids[*self._scope, held.request.request_id] = None
         if self._cloud is not None:
             if unused := [held.ack_id for held in self._held.values()]:
                 with contextlib.suppress(Exception):  # they come back by themselves when the lease runs out
@@ -342,8 +379,7 @@ class PubsubTransport:
             self._cloud.close()
 
     def _open_turns(self) -> list[_Turn]:
-        mine = (str(self._services.data_dir), self._name)
-        return [turn for key, turn in list(_TURNS.items()) if key[:2] == mine]
+        return [turn for key, turn in list(_TURNS.items()) if key[:2] == self._scope]
 
     async def _call(self, fn: Callable, *args: Any) -> Any:
         """Run a blocking network call in a daemon thread: an executor thread stuck in one would hold up the end of
@@ -477,8 +513,21 @@ class PubsubTransport:
         async with self._slots:
             while (pause := self._paused_until - time.monotonic()) > 0:
                 await asyncio.sleep(pause)
-            held.waiting = False
-            return await self._settle(held) or await self._run(held)
+            deadline = time.monotonic() + self.START_SECONDS
+            while not self._closing:
+                # A failed reload can leave the adapter connected without hooks indefinitely.
+                if self._scope[0] not in _live and time.monotonic() < deadline:
+                    await asyncio.sleep(0.05)
+                    continue
+                held.waiting = False
+                if await self._settle(held) or self._closing:
+                    return True
+                if (activation := _live.get(self._scope[0])) is not None:
+                    return await self._run(held, activation)
+                if time.monotonic() >= deadline:
+                    return await self._retry(held)
+                held.waiting = True
+            return True
 
     async def _settle(self, held: _Held) -> bool:
         """Whether the request is over without a run."""
@@ -487,8 +536,10 @@ class PubsubTransport:
             return True
         if await asyncio.to_thread(self._store.known, request.request_id):
             await self._drop_duplicate(held)
+        elif _next_ids.get((*self._scope, request.request_id), request.request_id) is None:
+            await self._answer_unclaimed(held, "interrupted")
         elif request.problem or request.expired():
-            await self._answer_unrun(held, "malformed" if request.problem else "expired")
+            await self._answer_unclaimed(held, "malformed" if request.problem else "expired")
         else:
             return False
         return True
@@ -516,8 +567,8 @@ class PubsubTransport:
         logger.warning("[pubsub] Dropped a duplicate of request %s", held.request.request_id)
         await self._acknowledge(held)
 
-    async def _answer_unrun(self, held: _Held, error: str) -> None:
-        """The outcome of a request that never reached the model. It is claimed too, so it stays the only one."""
+    async def _answer_unclaimed(self, held: _Held, error: str) -> None:
+        """Claim a request that has no claim from the start hook, so this stays its only outcome."""
         request = held.request
         if not await asyncio.to_thread(self._store.claim, request.request_id, request.conversation_id):
             await self._drop_duplicate(held)
@@ -534,17 +585,23 @@ class PubsubTransport:
 
     # -- Running ------------------------------------------------------------
 
-    async def _run(self, held: _Held) -> bool:
+    async def _run(self, held: _Held, activation: object) -> bool:
         """Hand the request to Hermes and see it through. False: Hermes turned it away, try again."""
         request = held.request
-        key = (str(self._services.data_dir), self._name, request.conversation_id)
-        turn = _TURNS[key] = _Turn(request, self._store)
+        key = (*self._scope, request.conversation_id)
+        attempt = (*self._scope, request.request_id)
+        turn = _TURNS[key] = _Turn(request, self._store, _next_ids.get(attempt))
+        pending = held.dispatched
+        held.dispatched = True
         try:
-            if not await self._start(turn):
+            dispatched = await self._start(turn, activation)
+            held.dispatched = pending or dispatched
+            if not turn.began:
                 # A turn Hermes was told to block, or a notice it sent, is still on its way out.
                 await turn.until(lambda: turn.began or turn.stopped or not turn.working, self.FINISH_SECONDS)
                 turn.close()  # either it has begun by now or it never will
             if turn.began:
+                _next_ids.pop(attempt, None)
                 await self._acknowledge(held)
                 await self._finished(turn)
         finally:
@@ -554,28 +611,41 @@ class PubsubTransport:
             text, error = self._outcome(turn)
             text, truncated = cut_at_sentence(text, self._settings.max_reply_chars)
             await self._finish(self._record(request, text=text, truncated=truncated, error=error))
+        elif self._closing and not turn.problem:
+            return True
+        elif dispatched and not turn.problem and _live.get(self._scope[0]) is not activation:
+            # The start hook may have been absent during reload. Never repeat a possible model call.
+            await self._answer_unclaimed(held, "interrupted")
         elif turn.problem == "duplicate":
             await self._drop_duplicate(held)
         elif turn.problem == "expired" or request.expired():
-            await self._answer_unrun(held, "expired")
-        elif self._closing:
-            return True
+            await self._answer_unclaimed(held, "expired")
         else:
-            attempts = await asyncio.to_thread(self._store.attempt, request.request_id)
-            # An answer without a single hook call is what a proxied turn looks like. Then it did run, elsewhere.
-            if attempts < self.MAX_ATTEMPTS and not (turn.turned_away and not _hooks_run.is_set()):
-                delay = self.TURNED_AWAY_SECONDS[min(attempts, len(self.TURNED_AWAY_SECONDS)) - 1]
-                logger.warning("[pubsub] Hermes did not take request %s; next attempt in %d s", request.request_id,
-                               delay)
-                self._paused_until = time.monotonic() + delay  # it would turn the others away too
+            # Hermes ignores a message id it has seen. That is good if the request may have run or may still start.
+            # Only when it certainly didn't, the next attempt gets a new one.
+            if turn.never_started or turn.problem == "store":
+                held.dispatched = False
+                _next_ids[attempt] = f"{request.request_id}:{uuid.uuid4().hex}"
+            if not self._closing and not await self._retry(held, turn.turned_away):
                 return False
-            await self._answer_unrun(held, "not_run")
         if not self._closing:
             await asyncio.sleep(self.SETTLE_SECONDS)
         return True
 
-    async def _start(self, turn: _Turn) -> bool:
-        """Hand the request to Hermes. True once its turn began."""
+    async def _retry(self, held: _Held, turned_away: bool = False) -> bool:
+        """False to try again here. An answer without a hook call may have come from a proxy."""
+        request_id = held.request.request_id
+        attempts = await asyncio.to_thread(self._store.attempt, request_id)
+        if attempts >= self.MAX_ATTEMPTS or (turned_away and self._scope[0] not in _hooks_run):
+            await self._answer_unclaimed(held, "not_run")
+            return True
+        delay = self.TURNED_AWAY_SECONDS[min(attempts, len(self.TURNED_AWAY_SECONDS)) - 1]
+        logger.warning("[pubsub] Hermes did not take request %s; next attempt in %d s", request_id, delay)
+        self._paused_until = time.monotonic() + delay  # it would turn the others away too
+        return False
+
+    async def _start(self, turn: _Turn, activation: object) -> bool:
+        """Hand the request to Hermes and wait for the start hook. False if dispatch failed."""
         request = turn.request
         prompts = []
         if request.sender:
@@ -587,23 +657,24 @@ class PubsubTransport:
         try:
             await self._dispatch(Inbound(
                 chat_id=self._name, chat_name=self._name, chat_type="dm", user_id=self._name,
-                thread_id=request.conversation_id, message_id=request.request_id, text=request.text,
+                thread_id=request.conversation_id, message_id=turn.message_id, text=request.text,
                 channel_prompt="\n\n".join(prompts) or None,
                 allow_gateway_control=False))  # "/new" or "yes" in a request is text, not a command or an approval
         except Exception as exc:
             logger.error("[pubsub] Hermes did not take request %s (%s)", request.request_id, type(exc).__name__,
                          exc_info=logger.isEnabledFor(logging.DEBUG))
-            return turn.began
+            return False
 
         def decided() -> bool:
-            return bool(turn.began or turn.problem or turn.stopped or turn.turned_away)
+            return bool(turn.began or turn.problem or turn.stopped or turn.turned_away
+                        or (turn.processed and _live.get(self._scope[0]) is not activation))
 
         while not decided():
             working = turn.working  # Hermes may compress a long conversation first: no limit on that
             if not await turn.until(lambda: decided() or turn.working != working,
                                     None if working else self.START_SECONDS):
                 break
-        return turn.began
+        return True
 
     async def _finished(self, turn: _Turn) -> None:
         """Wait until Hermes is done with a turn that began."""
@@ -623,7 +694,13 @@ class PubsubTransport:
             return "", "cancelled" if turn.cancelled else "interrupted"
         if turn.ended.failed:
             return "", "agent_failed"
-        final, answer = (turn.final or "").strip(), turn.answer.strip()
+        final, answer = (turn.final or "").strip(), (turn.answer or "").strip()
+        # Without reply_ready the final reply could be just reasoning or a footer. With early_return it is the answer:
+        # runtimes such as the Codex app server never call reply_ready.
+        if turn.answer is None and turn.ended.turn_exit_reason != "early_return":
+            return "", "interrupted" if final or turn.attachments else "empty_reply"
+        if turn.answer is not None and not answer:
+            return "", "empty_reply"
         if turn.attachments:
             text = with_attachments(answer, final, turn.attachments)
         else:  # Hermes may put reasoning or a footer around the answer when the user turned those on
@@ -639,8 +716,10 @@ class PubsubTransport:
         """Keep the final answer of an open request; refuse everything else. Interim text must be refused,
         not swallowed: Hermes skips the final reply when it believes the same text was already delivered."""
         if message.chat_id != self._name:  # from a scheduled job
-            return await _send_outbound(self._services, message, self._platform)
-        turn = _TURNS.get((str(self._services.data_dir), self._name, message.thread_id or ""))
+            if self._closing or self._config_error:
+                return Receipt(success=False, error=self._config_error or "Pub/Sub is disconnecting")
+            return await _publish_outbound(message, self._settings, self._key)
+        turn = _TURNS.get((*self._scope, message.thread_id or ""))
         if turn is not None and isinstance(message.payload, ApprovalCard):
             task = asyncio.create_task(self._deny(turn.request.conversation_id))
             self._denials.add(task)
@@ -649,15 +728,18 @@ class PubsubTransport:
         if turn is not None and turn.began and isinstance(message.payload, Media) and message.payload.kind != "voice":
             # Hermes cuts image links and paths of existing files out of the text to send them as attachments.
             # There are none here, so they go back into the answer.
-            turn.attachments.append(message.payload.source)
-            return Receipt(success=True, message_id=turn.request.request_id)
+            turn.attachments.append((message.payload.source, message.text or ""))
+            return Receipt(success=True, message_id=turn.message_id)
         if (turn is not None and message.payload is None and not message.interim
-                and message.reply_to == turn.request.request_id and (message.metadata or {}).get("notify")):
+                and message.reply_to == turn.message_id and (message.metadata or {}).get("notify")):
             if turn.began:
                 if turn.final is None:
                     turn.final = message.text or ""
-                return Receipt(success=True, message_id=turn.request.request_id)
+                return Receipt(success=True, message_id=turn.message_id)
             turn.turned_away = True
+            # With the name of a profile on it, it may be a model's answer from there that only reads like a notice.
+            turn.never_started = not (message.metadata or {}).get("hermes_profile") and bool(
+                NEVER_STARTED.fullmatch((message.text or "").strip()))
             turn.signal()
         logger.debug("[pubsub] Not delivering a non-final message (%d characters)", len(message.text or ""))
         return Receipt(success=False, permanent=True, error="Pub/Sub delivers only the final answer to an open request")
@@ -678,16 +760,22 @@ class PubsubTransport:
 
     async def processing_started(self, chat_id: str, message_id: Optional[str]) -> None:
         for turn in self._open_turns():
-            if turn.request.request_id == message_id:
-                turn.working = True
+            if turn.message_id == message_id:
+                turn.working, turn.processed = True, False
                 turn.signal()
 
     async def processing_finished(self, chat_id: str, message_id: Optional[str], outcome: str) -> None:
         for turn in self._open_turns():
-            if turn.request.request_id == message_id:
-                turn.working = False
+            if turn.message_id == message_id:
+                turn.working, turn.processed = False, True
                 turn.stopped = turn.stopped or outcome == "cancelled"
                 turn.signal()
+                if outcome == "cancelled" and turn.began and not turn.cancelled and turn.ended is None:
+                    # Hermes cancelled delivery. Stop the worker too, or it can take the next request as a follow-up.
+                    try:
+                        await self._command(turn.request.conversation_id, "/stop")
+                    except Exception as exc:
+                        logger.warning("[pubsub] Could not stop request %s (%s)", message_id, type(exc).__name__)
 
     async def get_chat_info(self, chat_id: str) -> ChatInfo:
         return ChatInfo(name=chat_id, kind="dm")
@@ -697,6 +785,7 @@ class PubsubTransport:
     async def _finish(self, record: dict[str, Any]) -> None:
         """Record the outcome, then deliver it. What fails here stays in the store for _outbox_loop."""
         request_id, left = record["request_id"], False
+        _next_ids.pop((*self._scope, request_id), None)
         self._sending.add(request_id)
         try:
             try:
@@ -785,39 +874,58 @@ class PubsubTransport:
 plugin = Plugin()
 
 
-def _hook_turn(ctx: HookContext) -> Optional[_Turn]:
-    """The request the calling hook's agent is working on."""
+@plugin.setup
+def _activate(ctx: SetupContext) -> None:
+    folder, token = str(ctx.services.data_dir), object()
+
+    def cleanup() -> None:
+        with _live_lock:
+            if _live.get(folder) is token:
+                del _live[folder]
+
+    with _live_lock:
+        _live[folder] = token
+    ctx.on_cleanup(cleanup)
+
+
+def _hook_key(ctx: HookContext) -> Optional[tuple[str, str, str]]:
+    """The calling hook's profile, subscription and conversation."""
+    # The hook has the current activation, even when Hermes kept an older adapter.
     try:
         origin, folder = ctx.session.origin, str(ctx.services.data_dir)
-    except RuntimeError:  # no session bound
+    except RuntimeError:  # no session bound, or this hook's activation has been disposed
         return None
-    return _TURNS.get((folder, origin.chat_id, origin.thread_id)) if origin is not None else None
+    return (folder, origin.chat_id, origin.thread_id) if origin is not None else None
 
 
 @plugin.on(turn_hooks.before_start)
 def _before_model(ctx: HookContext, event: TurnInput) -> Optional[BlockTurn]:
     """The last moment before work begins. Also stops any Pub/Sub turn without an open request, such as one
     Hermes tries to continue after its outcome was reported."""
-    _hooks_run.set()
+    with contextlib.suppress(RuntimeError):  # this hook's activation has been disposed
+        _hooks_run.add(str(ctx.services.data_dir))
     if event.platform != "pubsub":  # a subagent's platform is "subagent"
         return None
-    turn = _hook_turn(ctx)
-    if turn is not None and turn.begin(event.turn_id):
+    if (key := _hook_key(ctx)) and (turn := _TURNS.get(key)) and turn.begin(event.turn_id):
         return None
     return BlockTurn("This request is no longer open.")
 
 
 @plugin.on(turn_hooks.reply_ready)
 def _after_model(ctx: HookContext, event: TurnReply) -> None:
-    if event.platform == "pubsub" and (turn := _hook_turn(ctx)) is not None and turn.turn_id == event.turn_id:
+    if event.platform != "pubsub" or not (key := _hook_key(ctx)):
+        return
+    if (turn := _TURNS.get(key)) and turn.turn_id == event.turn_id:
         turn.answer = event.assistant_response
 
 
 @plugin.on(turn_hooks.end)
 def _turn_ended(ctx: HookContext, event: TurnEnded) -> None:
+    if event.platform != "pubsub" or not (key := _hook_key(ctx)):
+        return
+    turn = _TURNS.get(key)
     # An interrupted exit may come without a turn id.
-    if (event.platform == "pubsub" and (turn := _hook_turn(ctx)) is not None and turn.began
-            and event.turn_id in (None, turn.turn_id)):
+    if turn is not None and turn.began and event.turn_id in (None, turn.turn_id):
         turn.ended = event
         turn.signal()
 
@@ -825,13 +933,13 @@ def _turn_ended(ctx: HookContext, event: TurnEnded) -> None:
 def _outbound_prompt(_session: PromptSession, services: Services) -> str:
     try:
         targets = read_settings(services.settings.platform("pubsub").extra).targets
+        told = {name: target.when for name, target in targets.items() if target.when}
+        if not told:
+            return ""
+        return OUTBOUND_PROMPT.format(hermes=services.cli_prefix, example=next(iter(told)),
+                                      targets="\n".join(f"- `pubsub:{name}`: {when}" for name, when in told.items()))
     except (RuntimeError, ValueError):
         return ""
-    told = {name: target.when for name, target in targets.items() if target.when}
-    if not told:
-        return ""
-    return OUTBOUND_PROMPT.format(hermes=services.cli_prefix, example=next(iter(told)),
-                                  targets="\n".join(f"- `pubsub:{name}`: {when}" for name, when in told.items()))
 
 
 plugin.system_prompt_section("pubsub-outbound", _outbound_prompt)

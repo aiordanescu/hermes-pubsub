@@ -1,7 +1,7 @@
 name: pubsub-platform
 label: Google Cloud Pub/Sub
 kind: platform
-version: 0.1.1
+version: 0.1.2
 requires_hermes: ">=1.1.0"
 description: >
   Google Cloud Pub/Sub gateway adapter for Hermes Agent.

@@ -8,7 +8,9 @@ import signal
 import sqlite3
 import subprocess
 import sys
+import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import pytest
@@ -35,6 +37,7 @@ class Gateway:
         settings.update(config or {})
         settings["platforms"] = {"pubsub": {
             "enabled": True, "extra": extra, **settings.get("platforms", {}).get("pubsub", {})}}
+        self.settings = settings
         (self.home / "config.yaml").write_text(json.dumps(settings))  # JSON is YAML
         env = {"PUBSUB_SERVICE_ACCOUNT_JSON": json.dumps(google.key),
                "PUBSUB_ALLOWED_USERS": extra["subscription"].rpartition("/")[2], **env}
@@ -71,6 +74,27 @@ class Gateway:
         done = subprocess.run([sys.executable, "-m", "hermes_cli.main", *args], env=self.env, cwd=self.home.parent,
                               capture_output=True, text=True, timeout=90, stdin=subprocess.DEVNULL)
         return done.returncode, done.stdout + done.stderr
+
+    def reload(self, restarted=False):
+        """Ask for the same reload as plugins enable, and check what happened to the adapter."""
+        from gateway.control_socket import reload_gateway_plugins
+        result = reload_gateway_plugins(self.home)
+        assert result and result["reloaded"] and not result["platforms_pending"], result
+        assert result["platforms_restarted"] == (["pubsub"] if restarted else []), result
+        return result["plugins"]
+
+    def update(self):
+        with (self.home / "plugins" / "pubsub" / "adapter.py").open("a") as source:
+            source.write("\n# New revision\n")
+        self.reload(restarted=True)
+
+    def install_other(self):
+        other = self.home / "plugins" / "other"
+        version = "0.0.2" if other.exists() else "0.0.1"
+        other.mkdir(exist_ok=True)
+        (other / "plugin.yaml").write_text(f"name: other\nversion: {version}\ndescription: Other plugin\n")
+        (other / "__init__.py").write_text("def register(ctx):\n    pass\n")
+        assert "other" in self.reload()
 
     def log(self):
         return self.log_path.read_text(errors="replace") if self.log_path.exists() else ""
@@ -201,6 +225,27 @@ def test_cancel(google, model, gateway):
     assert not (gw.home.parent / "late").exists()
 
 
+def test_requests_that_hermes_turns_away_run_later(google, model, gateway):
+    """During hermes pause and at the limit for sessions."""
+    sub, docs, settings = with_documents(google)
+    gw = gateway(settings, {"max_concurrent_sessions": 1})
+    google.put(sub, text="[[say hello]]", request_id="a-0", conversation_id="a")
+    assert reply(google, docs, "a-0")["text"] == "hello"
+    assert gw.hermes("pause")[0] == 0
+    google.put(sub, text="[[say resumed]]", request_id="a-1", conversation_id="a")
+    wait_for(lambda: "did not take request a-1" in gw.plugin_log(), what="the refusal")
+    assert gw.hermes("resume")[0] == 0
+    item = reply(google, docs, "a-1")
+    assert (item["status"], item["text"]) == ("ok", "resumed")
+    google.put(sub, text="[[slow 6 first]]", request_id="a-2", conversation_id="b")
+    wait_for(lambda: "slow 6 first" in model.turns, what="the slow turn")
+    google.put(sub, text="[[say second]]", request_id="a-3", conversation_id="c")
+    assert reply(google, docs, "a-2")["text"] == "first"
+    item = reply(google, docs, "a-3")
+    assert (item["status"], item["text"]) == ("ok", "second") and "did not take request a-3" in gw.plugin_log()
+    assert sorted(model.turns) == ["say hello", "say resumed", "say second", "slow 6 first"]
+
+
 def test_only_the_final_answer(google, model, gateway):
     sub, docs, settings = with_documents(google)
     gw = gateway(settings)
@@ -241,6 +286,47 @@ def test_a_subagent_is_waited_for_and_does_not_answer_the_request(google, model,
     item = reply(google, docs, "parent")
     assert "slow 2 child-answer" in model.turns
     assert item["status"] == "ok" and item["text"].startswith("Done:") and "child-answer" in item["text"], item
+
+
+def test_codex_app_server_returns_its_answer_without_a_reply_hook(google, model, gateway, tmp_path):
+    # A single turn over the app-server protocol. The native runtime bypasses Hermes' turn finalizer.
+    binary = tmp_path / "codex"
+    binary.write_text(f"#!{sys.executable}\n" + """
+import json, sys
+
+def send(**message):
+    print(json.dumps(message), flush=True)
+
+if "--version" in sys.argv:
+    print("codex-cli 0.150.0")
+    sys.exit()
+for line in sys.stdin:
+    request = json.loads(line)
+    if "id" not in request:
+        continue
+    method, ident = request.get("method"), request["id"]
+    if method == "thread/start":
+        send(id=ident, result={"thread": {"id": "thread"}})
+    elif method == "turn/start":
+        turn = {"id": "turn"}
+        ids = {"threadId": "thread", "turnId": "turn"}
+        send(id=ident, result={"turn": turn})
+        send(method="turn/started", params={**ids, "turn": turn})
+        item = {"type": "agentMessage", "id": "answer", "text": "Paris."}
+        send(method="item/completed", params={**ids, "item": item})
+        send(method="turn/completed", params={**ids, "turn": {**turn, "status": "completed"}})
+    else:
+        send(id=ident, result={})
+""")
+    binary.chmod(0o700)
+    sub, docs, settings = with_documents(google)
+    gateway(settings, config={
+        "model": {"provider": "fake", "default": "fake", "openai_runtime": "codex_app_server",
+                  "codex_bin": str(binary), "context_length": 200_000},
+        "providers": {"fake": {"base_url": model.url, "api_key": "none", "default_model": "fake"}}})
+    google.put(sub, text="Capital of France?", request_id="native")
+    item = reply(google, docs, "native")
+    assert (item["status"], item["text"], model.turns) == ("ok", "Paris.", [])
 
 
 def test_the_model_fails(google, model, gateway):
@@ -339,6 +425,136 @@ def test_clean_stop_in_the_middle_of_a_turn(google, model, gateway):
     assert len(google.published[replies]) == 2
 
 
+def hold_answer(model, text):
+    """Keep one turn open until the test lets it finish."""
+    release, answer = threading.Event(), model.answer
+
+    def wait(body):
+        result = answer(body)
+        if result[1] and result[1].get("content") == text:
+            result[1]["reasoning_content"] = "This reasoning must never be part of the reply."
+            release.wait(15)
+        return result
+    model.answer = wait
+    return release
+
+
+@pytest.mark.parametrize("rewrite", [False, True], ids=["another-plugin", "same-files"])
+def test_reload_keeps_the_adapter_running(google, model, gateway, rewrite):
+    sub, replies = google.subscription(), google.topic("replies")
+    gw = gateway({"subscription": sub, "reply_topic": replies},
+                 config={"plugins": {"enabled": ["pubsub-platform", "other"]}})
+
+    def reload():
+        if rewrite:
+            # A reinstall can change the files' timestamps without changing a byte.
+            for source in (gw.home / "plugins" / "pubsub").glob("*.py"):
+                source.write_bytes(source.read_bytes())
+            gw.reload()
+        else:
+            gw.install_other()
+
+    reload()  # before the first hook has run
+    google.put(sub, text="[[say before]]", request_id="r-0")
+    assert next_reply(google, replies, 1, 15)["text"] == "before"
+    release = hold_answer(model, "first")
+    google.put(sub, text="[[say first]]", request_id="r-1", conversation_id="a")
+    wait_for(lambda: "say first" in model.turns and not google.left(sub), 15, "the first turn")
+    google.put(sub, text="[[say second]]", request_id="r-2", conversation_id="a")
+    wait_for(lambda: google.held(sub) == 1, what="the waiting message")
+    reload()
+    assert gw.log().count(READY) == 1
+    release.set()
+    google.put(sub, text="[[say third]]", request_id="r-3", conversation_id="b")
+    wait_for(lambda: len(google.published[replies]) >= 4, 20, "all four replies")
+    wait_for(lambda: gw.rows() == {f"r-{i}": "done" for i in range(4)}, what="the outcomes")
+    gw.stop()
+    assert "plugin activation has been disposed" not in gw.log() and "disconnect error" not in gw.log()
+    assert sorted((r["request_id"], r["text"]) for r, _ in google.published[replies]) == [
+        ("r-0", "before"), ("r-1", "first"), ("r-2", "second"), ("r-3", "third")]
+    assert sorted(model.turns) == ["say before", "say first", "say second", "say third"]
+
+
+def test_plugin_update_in_the_middle_of_a_turn(google, model, gateway):
+    sub, replies = google.subscription(), google.topic("replies")
+    gw = gateway({"subscription": sub, "reply_topic": replies, "max_reply_chars": 32}, config={
+        "agent": {"api_max_retries": 1, "restart_drain_timeout": 5},
+        "display": {"show_reasoning": True, "runtime_footer": {"enabled": True}}})
+    release = hold_answer(model, "in time")
+    google.put(sub, text="[[slow 30 cut short]]", request_id="r-update")
+    wait_for(lambda: "slow 30 cut short" in model.turns, what="the slow turn")
+    google.put(sub, text="[[say in time]]", request_id="r-drain", conversation_id="other")
+    wait_for(lambda: "say in time" in model.turns and not google.left(sub), what="the other turn")
+    google.put(sub, text="[[say waited]]", request_id="r-wait", conversation_id="other")
+    wait_for(lambda: google.held(sub) == 1, what="the waiting message")
+
+    with ThreadPoolExecutor(2) as pool:
+        first = pool.submit(gw.update)
+        wait_for(lambda: "pubsub waits for" in gw.log(), 10, "the gateway to drain the old adapter")
+        before = gw.log().count("Plugin discovery complete")
+        second = pool.submit(gw.update)
+        wait_for(lambda: gw.log().count("Plugin discovery complete") > before, 4, "the next plugin update")
+        release.set()
+        google.put(sub, text="[[say arrived]]", request_id="r-new", conversation_id="new")
+        first.result()
+        second.result()
+    assert gw.log().count(READY) >= 2
+    assert "disconnect error" not in gw.log() and "pubsub disconnected" in gw.log()
+    drained, = [r for r, _ in google.published[replies] if r["request_id"] == "r-drain"]
+    assert (drained["status"], drained["text"], drained["truncated"]) == ("ok", "in time", False)
+    google.put(sub, text="[[say after the update]]", request_id="r-after")
+    wait_for(lambda: len(google.published[replies]) >= 5, 15, "all five replies")
+    assert sorted((r["request_id"], r["text"] or r["error"]["code"]) for r, _ in google.published[replies]) == [
+        ("r-after", "after the update"), ("r-drain", "in time"), ("r-new", "arrived"), ("r-update", "interrupted"),
+        ("r-wait", "waited")]
+    assert sorted(model.turns) == ["say after the update", "say arrived", "say in time", "say waited", "slow 30 cut short"]
+
+
+def test_plugin_update_with_the_default_drain(google, model, gateway):
+    sub, replies = google.subscription(), google.topic("replies")
+    gw = gateway({"subscription": sub, "reply_topic": replies})
+    google.put(sub, text="[[slow 30 cut short]]", request_id="running", conversation_id="c")
+    wait_for(lambda: "slow 30 cut short" in model.turns and not google.left(sub), what="the slow turn")
+    waiting = google.put(sub, text="[[say waited]]", request_id="waiting", conversation_id="c")
+    wait_for(lambda: google.held(sub) == 1, what="the waiting message")
+    gw.update()
+    assert "disconnect error" not in gw.log() and gw.log().count(READY) == 2
+    assert google.given_back == [waiting]
+    assert next_reply(google, replies, 1, 5)["error"]["code"] == "interrupted"
+    assert next_reply(google, replies, 2, 10)["text"] == "waited"
+    assert model.turns == ["slow 30 cut short", "say waited"] and len(google.published[replies]) == 2
+
+
+def test_disable_during_a_turn(google, model, gateway):
+    sub, docs, settings = with_documents(google)
+    gw = gateway(settings, GATEWAY_ALLOWED_USERS=sub.rpartition("/")[2],
+                 config={"agent": {"api_max_retries": 1, "restart_drain_timeout": 5}})
+    release = hold_answer(model, "draining")
+    google.put(sub, text="[[say draining]]", request_id="running", conversation_id="a")
+    wait_for(lambda: "say draining" in model.turns and not google.left(sub), what="the first turn")
+    config = gw.home / "config.yaml"
+    config.write_text(json.dumps({**gw.settings, "plugins": {"disabled": ["pubsub-platform"]}}))
+    with ThreadPoolExecutor(1) as pool:
+        reload = pool.submit(gw.reload)
+        wait_for(lambda: "pubsub waits for" in gw.log(), 10, "the gateway to drain the old adapter")
+        expiry = time.time() + 1
+        google.put(sub, text="[[say later]]", request_id="later", conversation_id="b")
+        google.put(sub, text="[[say never]]", request_id="expired", conversation_id="c", expires_at=expiry)
+        wait_for(lambda: google.held(sub) == 2, 3, "both requests to arrive")
+        wait_for(lambda: time.time() > expiry)
+        release.set()
+        reload.result()
+    assert "pubsub disconnected" in gw.log() and "disconnect error" not in gw.log()
+    assert "Request later received" not in gw.plugin_log() and "Request expired received" not in gw.plugin_log()
+    assert model.turns == ["say draining"]
+    config.write_text(json.dumps(gw.settings))
+    gw.reload()
+    assert gw.log().count(READY) == 2
+    assert reply(google, docs, "later", 10)["text"] == "later"
+    assert reply(google, docs, "expired", 10)["status"] == "expired"
+    assert model.turns == ["say draining", "say later"]
+
+
 def test_instructions_and_user_display_settings(google, model, gateway):
     """The answer stays clean when the user turned on progress, commentary, reasoning and streaming."""
     sub, docs, settings = with_documents(google)
@@ -383,10 +599,12 @@ def test_one_way(google, model, gateway):
 
 def test_messages_of_its_own(google, model, gateway):
     """From the command line, from a scheduled job, and the agent knows how."""
+    from gateway.control_socket import query_gateway_control
     sub, docs, settings = with_documents(google)
     news, door = google.topic("news"), google.topic("door")
     gw = gateway({**settings, "targets": {
-        "news": {"topic": news, "when": "It can wait."}, "door": {"topic": door}}})
+        "news": {"topic": news, "when": "It can wait."}, "door": {"topic": door}}},
+        config={"plugins": {"enabled": ["pubsub-platform", "other"]}})
 
     code, output = gw.hermes("send", "--to", "pubsub:news", "The backup is done.")
     assert code == 0, output
@@ -401,10 +619,14 @@ def test_messages_of_its_own(google, model, gateway):
                              "--deliver", "pubsub:door", "0 0 1 1 *")
     assert code == 0, output
     jobs = json.loads((gw.home / "cron" / "jobs.json").read_text())
-    code, output = gw.hermes("cron", "run", (jobs["jobs"] if isinstance(jobs, dict) else jobs)[0]["id"])
-    assert code == 0, output
+    gw.install_other()
+    # The dashboard's Run now uses the live adapter. The CLI runs the job in a separate process.
+    job_id = (jobs["jobs"] if isinstance(jobs, dict) else jobs)[0]["id"]
+    result = query_gateway_control(gw.home, "cron-run-now", params={"job_id": job_id, "home": str(gw.home)}, timeout=10)
+    assert result and result["body"].get("claimed"), result
     body = wait_for(lambda: google.published[door], 30, "the scheduled message")[0][0]
     assert body["kind"] == "door" and "The door is open." in body["text"]
+    wait_for(lambda: "delivered to pubsub:door via live adapter" in gw.log(), 5, "delivery by the gateway")
 
     google.put(sub, text="[[say hello]]", request_id="o-1", conversation_id="a")
     assert reply(google, docs, "o-1")["text"] == "hello"

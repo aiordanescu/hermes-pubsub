@@ -5,7 +5,8 @@ each message as an agent turn and, if you want the answer, publishes it to a rep
 makes outbound connections, and no model runs while nothing arrives.
 
 - **At most one run per request**, also after a redelivery or a crash.
-- **Stale requests are dropped** once their `expires_at` has passed.
+- **Stale requests are dropped** once their `expires_at` has passed. Both have
+  [rare exceptions](https://github.com/aiordanescu/hermes-pubsub#plugin-updates) while Hermes updates or reloads plugins.
 - **A request can be cancelled**, also while the agent works on it.
 - **Separate conversations** by `conversation_id`, side by side.
 - **A model of its own** for these requests, if you want one.

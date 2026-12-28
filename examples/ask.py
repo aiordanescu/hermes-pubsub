@@ -133,22 +133,31 @@ def wait_for_reply(token, mine, collection, request_id, deadline):
 
 def ask(token, topic, request, deadline, *, reply_topic=None, collection=None):
     request_id = request["request_id"]
+    cancel = {"cancel": request_id, "conversation_id": request["conversation_id"]}
     with subscription(token, reply_topic, request_id, deadline) as mine:
         try:
-            send(token, topic, request, deadline)
-        except CALL_ERRORS as exc:
-            if isinstance(exc, urllib.error.HTTPError) and 400 <= exc.code < 500:
-                raise  # Google refused the question
-            problem = "Publishing timed out." if isinstance(exc, TimeoutError) else f"Could not confirm publication ({exc})."
-        else:
-            reply = wait_for_reply(token, mine, collection, request_id, deadline)
-            if reply is not None:
-                return reply
-            problem = "No answer in time."
+            try:
+                send(token, topic, request, deadline)
+            except CALL_ERRORS as exc:
+                if isinstance(exc, urllib.error.HTTPError) and 400 <= exc.code < 500:
+                    raise  # Google refused the question
+                problem = ("Publishing timed out." if isinstance(exc, TimeoutError)
+                           else f"Could not confirm publication ({exc}).")
+            else:
+                reply = wait_for_reply(token, mine, collection, request_id, deadline)
+                if reply is not None:
+                    return reply
+                problem = "No answer in time."
+        except KeyboardInterrupt:
+            try:
+                send(token, topic, cancel)
+            except CALL_ERRORS as exc:
+                print(f"Could not confirm cancellation ({exc}).", file=sys.stderr)
+            raise
 
     # The question may have arrived even when its confirmation didn't.
     try:
-        send(token, topic, {"cancel": request_id, "conversation_id": request["conversation_id"]})
+        send(token, topic, cancel)
     except CALL_ERRORS as exc:
         sys.exit(f"{problem} Could not confirm cancellation ({exc}).")
     sys.exit(f"{problem} Sent a cancellation request.")

@@ -13,6 +13,8 @@ If you are on AWS, [hermes-sqs](https://github.com/aiordanescu/hermes-sqs) does 
 
 ## Install
 
+If you already have 0.1.0 or 0.1.1, [update while idle](#plugin-updates). A waiting request can run twice.
+
 ```sh
 hermes plugins install aiordanescu/hermes-pubsub/pubsub
 hermes plugins enable pubsub-platform
@@ -183,8 +185,9 @@ To stop a request, put its `request_id` in `cancel`, with the same `conversation
 {"cancel": "5f0c1c1e-0001", "conversation_id": "kitchen"}
 ```
 
-A request that waits never runs, not even when the cancel arrives first. A running turn is stopped the way Hermes' `/stop` does
-it, including the commands and subagents it started. What the agent already did stays done. The request's outcome is then
+A cancel can arrive even before the request. It prevents a waiting request from starting, with one
+[exception during reload](#plugin-updates). A running turn stops the way Hermes' `/stop` does, including the commands
+and subagents it started. What the agent already did stays done. The request's outcome is then
 `cancelled`; if it was over before, its outcome stays as it is. The cancel message has no outcome of its own.
 
 A cancel doesn't wait behind other requests, unless `max_waiting` messages are already here. Then Google keeps it back too.
@@ -216,8 +219,8 @@ documents up to a day late.
 
 [examples/ask.py](examples/ask.py) asks a question and waits for the answer, with either of the two. It needs only Python and an
 access token that you give it. Its timeout includes setup. If time runs out before it sends the question, it stops.
-If publishing is uncertain or the reply times out, it tries to cancel the question and reports any failure.
-Cleanup can take longer.
+If publishing is uncertain, the reply times out, or you press Ctrl+C while publishing or waiting for the answer, it tries
+to cancel the question and reports any failure. Cleanup can take longer.
 
 `status` is `ok`, `expired` or `error`. When it isn't `ok`, `text` is empty and `error` is
 `{"code": "...", "message": "..."}` with a fixed message:
@@ -225,10 +228,10 @@ Cleanup can take longer.
 | Code | Meaning | Did the agent act? |
 | --- | --- | --- |
 | `malformed` | The request was not valid | No |
-| `expired` | It expired before work began | No |
-| `not_run` | Hermes did not run it | No |
+| `expired` | It expired before work began | No, with [two exceptions](#limits) |
+| `not_run` | Hermes did not run it | No, with [two exceptions](#limits) |
 | `agent_failed` | The turn failed, for example a provider error | Maybe |
-| `interrupted` | The gateway stopped or crashed during the turn | Maybe |
+| `interrupted` | The turn was stopped or the plugin could not confirm how it ended | Maybe |
 | `cancelled` | A `cancel` message stopped it | Maybe |
 | `empty_reply` | The agent finished without an answer | Maybe |
 
@@ -278,11 +281,13 @@ mix-up of topics can't make the agent talk to itself.
 
 ## What is guaranteed
 
+These guarantees have [exceptions during plugin updates](#plugin-updates).
+
 - **At most one run per `request_id`.** The plugin records the id in a local SQLite file right before the first model call and
   never starts it again, also after a restart. It is kept for 32 days, and a message published more than 31 days ago is dropped,
   which is as long as Google can keep or replay one. The file is `requests.db` under `~/.hermes/plugin-data/`. If you
   delete it, or run two gateways with different Hermes homes on one subscription, this guarantee is gone.
-- **Never late.** `expires_at` is checked when its turn comes and again right before the first model call. It limits when
+- **Expiry.** `expires_at` is checked when its turn comes and again right before the first model call. It limits when
   work may start, not how long it takes.
 - **One at a time per conversation**, in the order of arrival. Different conversations run side by side. Pub/Sub itself doesn't
   promise to deliver in the order you published.
@@ -296,9 +301,16 @@ What happens to a message:
    Malformed and expired ones are recorded and acknowledged too, so they never loop.
 3. The agent runs, then the outcome is stored locally and delivered. A failed delivery is retried until it works.
 
-If Hermes turns the message away before step 2 is done, for example while it shuts down, the plugin tries again after 5 to 60
-seconds. After 8 attempts the outcome is `not_run`. If the subscription has a dead-letter topic, note that Google counts
-deliveries, and only a restart or an outage causes a new one here.
+If Hermes turns the message away before step 2 is done, for example while it is paused or at its session limit, the plugin tries
+again after 5 to 60 seconds. After 8 attempts the outcome is `not_run`. In two cases the message gets no second chance:
+
+- The gateway hasn't run a turn in this profile since it started. Then the outcome is `not_run` at once, because an answer from another
+  Hermes (proxy mode) looks just like a notice.
+- Hermes ignores the new attempts. It does so after some other notices, such as the one for maintenance, and at the session
+  limit in a profile that isn't the gateway's main one.
+
+If the subscription has a dead-letter topic, note that Google counts deliveries, and only a disconnect or an outage causes a
+new one here.
 
 If the gateway crashes:
 
@@ -306,20 +318,41 @@ If the gateway crashes:
 - **During the turn:** the turn is lost, not repeated. The next start reports `interrupted`. Some of the work may be done.
 - **After the turn:** the stored outcome is delivered at the next start.
 
-A clean stop gives a running turn Hermes' own drain time, then reports `interrupted`. Waiting messages go back
-to Google. One that was on its way at that moment shows up again after 30 seconds.
-
 Google errors: outages are retried with growing pauses of up to a minute. A bad key, missing rights and a missing subscription or
 reply topic show up as the platform's error state, and Hermes keeps trying to reconnect. Missing rights on Firestore only show up in the
 log, at the first reply.
 
+### Plugin updates
+
+On a clean stop or an update, running turns have `agent.restart_drain_timeout` seconds to finish. The default is 0,
+so by default Hermes cuts them short and the plugin reports `interrupted`. During an update the old adapter can still
+answer waiting requests while it drains. It returns the rest to Google for the new version. A message in transit can
+take up to 30 seconds to come back. If Hermes already accepted it but its turn never started, the new adapter reports
+`interrupted` on redelivery in the same process.
+
+**Update from 0.1.0 or 0.1.1 while idle.** The new adapter reports a running request as `interrupted`, but its old
+worker can keep running. A request waiting behind it in the same conversation can run twice and get its reply
+minutes late. The same can happen to the next request if you disable the plugin during a turn and enable it
+again before that turn ends. Wait for the turn to finish first.
+
+Reloading another plugin leaves this adapter running. During any plugin reload Hermes briefly removes the hooks.
+A turn starting in that gap can miss the final check for expiry and cancellation. The plugin reports `interrupted`
+even though the turn may have run. If the gateway also stops or crashes during that turn, it can run again.
+
 ## Limits
 
 - It doesn't work in Hermes' proxy mode, where it can't tell an answer from a failure. With `GATEWAY_PROXY_URL` it refuses to
-  start. It can't see `gateway.proxy_url` in `config.yaml`; there every request ends as `not_run`, although it may have run.
+  start. It can't see `gateway.proxy_url` in `config.yaml`; there requests end as `not_run` or `expired`, although they may
+  have run. The same goes for a route (`gateway.profile_routes`) to another profile.
+- Reasoning and the runtime footer, if you turned them on for display, are left out of the reply. The plugin can't tell them
+  apart from an answer that Hermes changed, for example to hide a secret or to take out the address of an image or the path
+  of a file, or when the model runs through the Codex app server. Then they come along. An empty answer from the Codex app
+  server arrives as Hermes' own notice.
 - A request has one answer and nothing after it. Background tasks can't report back to it; for later news, use
   [a message of its own](#messages-of-its-own).
 - One subscription per Hermes profile.
+- Leave `plugins.isolation` at its default, `in_process`. With `host`, requests go unanswered once Hermes has reloaded its
+  plugins, until the gateway restarts.
 - Hermes waits for subagents within the turn, unless you turned on `display.interim_assistant_messages` for everything. Then
   turn it off for this platform, or the answer is only "I started a subagent":
 

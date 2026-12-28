@@ -189,6 +189,30 @@ def test_uncertain_publish_cancels_without_sending_twice(google, monkeypatch, cl
     assert not any(method == "GET" or url.endswith(":pull") for method, url, _ in google.calls)
 
 
+@pytest.mark.parametrize("result", [PUBLISHED, refusal(503)], ids=["cancelled", "uncertain"])
+def test_interrupt_during_publish_cancels_then_propagates(google, monkeypatch, result):
+    interrupt = KeyboardInterrupt()
+    google.answers["publish"] = [interrupt, result]
+    with pytest.raises(KeyboardInterrupt) as stopped:
+        run(monkeypatch, "--reply-topic", REPLIES, "--conversation", "chat")
+    assert stopped.value is interrupt
+    question, cancel = google.sent()
+    assert cancel == {"cancel": question["request_id"], "conversation_id": "chat"}
+    assert [method for method, _, _ in google.calls].count("DELETE") == 1
+
+
+@pytest.mark.parametrize("reply", REPLY_MODES)
+def test_interrupt_while_waiting_cancels_then_propagates(google, monkeypatch, reply):
+    interrupt = KeyboardInterrupt()
+    google.answers["pull" if reply[1] == REPLIES else "GET"] = [interrupt]
+    with pytest.raises(KeyboardInterrupt) as stopped:
+        run(monkeypatch, *reply, "--conversation", "chat")
+    assert stopped.value is interrupt
+    question, cancel = google.sent()
+    assert cancel == {"cancel": question["request_id"], "conversation_id": "chat"}
+    assert [method for method, _, _ in google.calls].count("DELETE") == int(reply[1] == REPLIES)
+
+
 @pytest.mark.parametrize("reply", REPLY_MODES)
 @pytest.mark.parametrize("code", [403, 408, 429])
 def test_refused_publish_never_cancels(google, monkeypatch, reply, code):
