@@ -33,6 +33,22 @@ def test_a_domain_project_and_a_named_database():
     read(reply_collection="projects/a-project/databases/other-db/documents/apps/hermes/replies")
 
 
+@pytest.mark.parametrize("good, bad", [
+    ("pubsub.googleapis.com", "storage.googleapis.com"),
+    ("us-east1-pubsub.googleapis.com", "storage-pubsub.googleapis.com"),
+    ("europe-west12-pubsub.googleapis.com", "us-east1-pubsub.extra.googleapis.com"),
+    ("pubsub.us-central1.rep.googleapis.com", "pubsub.storage.rep.googleapis.com"),
+    ("pubsub.asia-northeast1.rep.googleapis.com", "pubsub.us-east1.googleapis.com"),
+    ("pubsub.antarctica-ice-shelf7.rep.googleapis.com", "pubsub.antarctica-ice-shelf123.rep.googleapis.com"),
+    ("pubsub-vpc1.p.googleapis.com", "storage-vpc1.p.googleapis.com"),
+    ("pubsub-a.p.googleapis.com", "pubsub-.p.googleapis.com"),
+    ("pubsub-abcdefghijklmnopqrst.p.googleapis.com", "pubsub-abcdefghijklmnopqrstu.p.googleapis.com")])
+def test_only_pubsub_endpoints(good, bad):
+    assert read(endpoint=good).endpoint == good
+    with pytest.raises(ValueError, match="endpoint.*Pub/Sub"):
+        read(endpoint=bad)
+
+
 @pytest.mark.parametrize("extra", [
     {"subscription": "requests"}, {"subscription": TOPIC}, {"subscription": 5}, {"subscription": SUBSCRIPTION + "\n"},
     {"reply_topic": SUBSCRIPTION}, {"reply_topic": TOPIC, "reply_collection": COLLECTION},

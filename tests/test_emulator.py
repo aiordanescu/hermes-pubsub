@@ -144,20 +144,18 @@ def test_a_deleted_subscription_and_a_quick_goodbye(emulator, make):  # noqa: F8
 
 
 def test_the_example_gets_its_own_answer(emulator, make, monkeypatch):  # noqa: F811
-    """examples/ask.py, with Google's own client, which the emulator's variable is meant for."""
+    """examples/ask.py, over REST."""
     import sys
     from conftest import ROOT
     sys.path.insert(0, str(ROOT / "examples"))
     import ask
-    from google.auth.credentials import AnonymousCredentials
-    monkeypatch.setenv("PUBSUB_EMULATOR_HOST", f"127.0.0.1:{PORT}")
+    monkeypatch.setattr(ask, "PUBSUB", f"http://127.0.0.1:{PORT}/v1/")
 
     async def run():
         requests, replies = emulator.topic(), emulator.topic()
         adapter = make(emulator.subscription(requests), reply_topic=replies)
         async with connected(adapter, Host(brain=works(adapter, "It is noon."))):
-            reply = await asyncio.to_thread(
-                ask.ask_through_topic, AnonymousCredentials(), requests, replies,
-                {"text": "What time is it?", "request_id": uuid.uuid4().hex}, time.time() + 30)
+            request = {"text": "What time is it?", "request_id": uuid.uuid4().hex, "conversation_id": "test"}
+            reply = await asyncio.to_thread(ask.ask, "token", requests, request, time.time() + 30, reply_topic=replies)
         assert reply["text"] == "It is noon."
     asyncio.run(run())

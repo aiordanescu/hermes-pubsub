@@ -163,7 +163,10 @@ def hostile(google, monkeypatch, tmp_path):
     netrc.write_text("default login host password host-password\n")
     netrc.chmod(0o600)
     for name, value in {
-            "HOME": str(home), "GOOGLE_APPLICATION_CREDENTIALS": str(key), "GOOGLE_CLOUD_PROJECT": "elsewhere",
+            "HOME": str(home), "NETRC": str(netrc), "GOOGLE_APPLICATION_CREDENTIALS": str(key),
+            "GOOGLE_CLOUD_PROJECT": "elsewhere",
+            "GOOGLE_AUTH_TRUST_BOUNDARY_ENABLED": "true",
+            "GOOGLE_SDK_EXPERIMENTAL_PYTHON_REGIONAL_ACCESS_BOUNDARY_LOOKUP_ENABLED": "true",
             "GOOGLE_CLOUD_QUOTA_PROJECT": "elsewhere", "GOOGLE_CLOUD_UNIVERSE_DOMAIN": "evil.example",
             "PUBSUB_EMULATOR_HOST": "127.0.0.1:9", "PUBSUB_PROJECT_ID": "elsewhere",
             "FIRESTORE_EMULATOR_HOST": "127.0.0.1:9", "GOOGLE_API_USE_MTLS_ENDPOINT": "always",
@@ -222,6 +225,49 @@ def test_a_hostile_host_changes_nothing(hostile, make, mode):
     assert set(google.proxy.asked) == hosts
 
 
+def test_a_redirect_from_firestore_is_an_error_and_opens_no_netrc(hostile, monkeypatch):
+    import requests
+    from pubsub.cloud import Cloud, CloudError, read_key
+    monkeypatch.setattr(requests.sessions, "get_netrc_auth", lambda *_, **__: pytest.fail("looked for a .netrc"))
+    cloud = Cloud(read_key(json.dumps(hostile.key)), "pubsub.googleapis.com")
+    hostile.fail("MOVED")
+    try:
+        with pytest.raises(CloudError, match="HTTP_302"):
+            cloud.create_document(hostile.collection(), "r-1", {"text": "hi"}, 0)
+    finally:
+        cloud.close()
+    assert hostile.calls == ["createDocument"] and set(hostile.signers) == {"plugin"}
+
+
+@pytest.mark.parametrize("refused", [False, True])
+def test_the_hosts_client_certificate_and_key_are_never_opened(hostile, tmp_path, monkeypatch, refused):
+    """Google checks for a certificate at import, so start a fresh interpreter with a real one to find."""
+    import subprocess
+    from conftest import ROOT
+    from fake_google import service_account
+    key, certificate = service_account("workload")
+    cert, private = tmp_path / "workload.pem", tmp_path / "key.pem"
+    cert.write_text(certificate)
+    private.write_text(key["private_key"])
+    # An explicit yes or no skips Google's check for the file.
+    monkeypatch.delenv("GOOGLE_API_USE_CLIENT_CERTIFICATE")
+    config = tmp_path / "home/.config/gcloud/certificate_config.json"
+    if refused:
+        config = tmp_path / "certificate_config.json"
+        monkeypatch.setenv("GOOGLE_API_CERTIFICATE_CONFIG", str(config))
+        hostile.fail("UNAUTHENTICATED", "createDocument")
+    config.write_text(json.dumps({"cert_configs": {"workload": {"cert_path": str(cert), "key_path": str(private)}}}))
+    topic = hostile.topic()
+    sub = hostile.subscription(topic)
+    done = subprocess.run([sys.executable, str(ROOT / "tests/check_host_files.py"), topic, sub, hostile.collection(),
+                           str(config), hostile.error], input=json.dumps(hostile.key), text=True, capture_output=True,
+                          cwd=ROOT, timeout=45)
+    assert done.returncode == 0, done.stderr[-2000:]
+    assert set(hostile.signers) == {"plugin"}
+    assert set(hostile.proxy.asked) == {"pubsub.googleapis.com:443", "firestore.googleapis.com:443"}
+    assert hostile.calls.count("createDocument") == 1  # retries belong to the outbox
+
+
 def test_a_regional_endpoint(google, make):
     async def run():
         adapter = make(google.subscription(), endpoint="us-east1-pubsub.googleapis.com")
@@ -229,6 +275,84 @@ def test_a_regional_endpoint(google, make):
             await until(lambda: "StreamingPull" in google.calls)
     asyncio.run(run())
     assert set(google.proxy.asked) == {"us-east1-pubsub.googleapis.com:443"}
+
+
+def signing_clock(monkeypatch, now):
+    """Move only the plugin's clock, leaving the server's alone."""
+    from pubsub import cloud
+    monkeypatch.setattr(cloud, "time", SimpleNamespace(time=lambda: now, gmtime=time.gmtime, strftime=time.strftime))
+
+
+def test_each_service_reuses_its_own_token_and_renews_it_early(google, monkeypatch):
+    from google.auth import jwt
+    from pubsub import cloud
+    start = int(time.time()) - 55 * 60  # keep both tokens valid at the server
+    sub, collection = google.subscription(), google.collection()
+    client = cloud.Cloud(cloud.read_key(json.dumps(google.key)), "pubsub.googleapis.com")
+    try:
+        for age in (0, 60, 55 * 60):
+            signing_clock(monkeypatch, start + age)
+            client.describe(sub)
+            client.create_document(collection, str(age), {"text": "hi"}, 0)
+    finally:
+        client.close()
+    assert set(google.tokens) == {"https://pubsub.googleapis.com/", "https://firestore.googleapis.com/"}
+    for audience, (first, second, renewed) in google.tokens.items():
+        assert first == second and renewed != first
+        for token, issued in ((first, start), (renewed, start + 55 * 60)):
+            assert jwt.decode_header(token)["kid"] == google.key["private_key_id"]
+            assert jwt.decode(token, verify=False) == {
+                "iss": google.key["client_email"], "sub": google.key["client_email"], "aud": audience,
+                "iat": issued, "exp": issued + 3600}
+
+
+def test_grpc_gets_a_signing_failure_through_the_callback(google, monkeypatch):
+    import grpc
+    from google.auth import jwt
+    from pubsub.cloud import Cloud
+    plugins, answers = [], []
+    credentials = grpc.metadata_call_credentials
+
+    def capture(plugin):
+        plugins.append(plugin)
+        return credentials(plugin)
+
+    def broken(*args):
+        raise ValueError("private detail")
+
+    monkeypatch.setattr(grpc, "metadata_call_credentials", capture)
+    monkeypatch.setattr(jwt, "encode", broken)
+    client = Cloud(google.key, "pubsub.googleapis.com")
+    context = SimpleNamespace(method_name="Publish", service_url="https://pubsub.googleapis.com/google.pubsub.v1.Publisher")
+    try:
+        plugins[0](context, lambda *args: answers.append(args))
+    finally:
+        client.close()
+    (metadata, error), = answers
+    assert not metadata and isinstance(error, Exception) and "private detail" not in str(error)
+
+
+def test_the_outbox_retries_a_firestore_401_with_a_new_token(google, make, monkeypatch):
+    from pubsub import cloud
+
+    async def run():
+        collection = google.collection()
+        adapter = make(google.subscription(), reply_collection=collection)
+        adapter._cloud = cloud.Cloud(adapter._key, "pubsub.googleapis.com")
+        finished(adapter, "r-1")
+        try:
+            signing_clock(monkeypatch, int(time.time()) - 5)
+            google.fail("UNAUTHENTICATED", "createDocument")
+            assert not await adapter._flush() and adapter._store.unsent() == ["r-1"]
+            assert google.calls == ["createDocument"]
+            google.fail()
+            monkeypatch.setattr(cloud, "time", time)
+            assert await adapter._flush() and not adapter._store.unsent()
+            first, retry = google.tokens["https://firestore.googleapis.com/"]
+            assert retry != first and google.document(collection, "r-1")["text"] == "hello"
+        finally:
+            adapter._cloud.close()
+    asyncio.run(run())
 
 
 def test_nothing_of_googles_library_is_loaded_for_a_command_that_does_not_need_it():

@@ -49,8 +49,12 @@ All settings, the message format and the exact guarantees are in the
 
 - **Whoever may publish to the topic can use the agent, with all of its tools.** Limit who has Pub/Sub Publisher on it.
 - **Your messages and the answers pass through your Google Cloud project**, which Google may charge for.
-- The key is only taken from this Hermes profile. Google credentials and Google settings of the host are never used, and without
-  its own key the plugin refuses to connect and to send.
+- The plugin signs its own tokens with this Hermes profile's service account key. Without it the plugin refuses to connect
+  and to send. It never uses the host's Google login or `~/.netrc`.
+- When the Pub/Sub message types load, Google's library may read `~/.config/gcloud/certificate_config.json` (or the path set
+  through `GOOGLE_API_CERTIFICATE_CONFIG` or gcloud) to choose an unused IAM address. It opens neither the certificate nor
+  the key named there.
 - It keeps a stream to Pub/Sub open while the gateway is up, and a small SQLite file in Hermes' plugin data folder with the
   ids of handled requests. An answer stays in it only until it is delivered.
-- It sends no telemetry, runs no shell commands of its own and contacts nothing but Google Pub/Sub and, if you choose it, Firestore.
+- It connects only to the configured Pub/Sub host and, for Firestore replies, `firestore.googleapis.com`. The machine's proxies,
+  CA bundles and TLS key logging settings still apply. It sends no telemetry and runs no shell commands of its own.

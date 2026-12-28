@@ -439,13 +439,14 @@ def test_a_hostile_host(google, model, gateway, tmp_path, with_key):
     gw = gateway({"subscription": sub, "reply_collection": collection, "targets": {"news": {"topic": topic}}},
                  ready=READY if with_key else "PUBSUB_SERVICE_ACCOUNT_JSON is not set in this Hermes profile", **env)
     code, output = gw.hermes("send", "--to", "pubsub:news", "hi")
-    google_hosts = [address for address in google.proxy.asked if "google" in address or "evil" in address]
     if with_key:
         assert code == 0, output
         assert reply(google, collection, "r-1")["text"] == "hello"
         assert set(google.signers) == {"plugin"}
-        assert set(google_hosts) <= {"pubsub.googleapis.com:443", "firestore.googleapis.com:443"}
+        expected = {"pubsub.googleapis.com:443", "firestore.googleapis.com:443"}
     else:
         assert code != 0 and "PUBSUB_SERVICE_ACCOUNT_JSON" in output
-        assert google.signers == {} and google_hosts == [] and google.left(sub) == 1
+        assert google.signers == {} and google.left(sub) == 1
         assert READY not in gw.log()
+        expected = set()
+    assert {address for address in google.proxy.asked if "google" in address or "evil" in address} == expected

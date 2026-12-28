@@ -1,7 +1,7 @@
 """Google Cloud Pub/Sub platform: one subscription in, one outcome per request out, and messages of the agent's own.
 
 The settings are in config.yaml under ``platforms.pubsub.extra`` (settings.py). The only secret is
-PUBSUB_SERVICE_ACCOUNT_JSON of the Hermes profile; Google credentials and Google variables of the host are never used
+PUBSUB_SERVICE_ACCOUNT_JSON of the Hermes profile. The host supplies neither the Google credentials nor the endpoints
 (cloud.py). PUBSUB_ALLOWED_USERS lists subscription names.
 Identity: whoever may publish to the topic may talk to the agent. ``user_id`` and ``chat_id`` are the subscription's
 name and ``thread_id`` is the conversation; the ``sender`` field is an unverified label and grants nothing.

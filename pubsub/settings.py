@@ -22,7 +22,12 @@ _SUBSCRIPTION_RE = re.compile(rf"{_PROJECT}/subscriptions/{_NAME}")
 _TOPIC_RE = re.compile(rf"{_PROJECT}/topics/{_NAME}")
 _COLLECTION_RE = re.compile(
     rf"{_PROJECT}/databases/(?:\(default\)|[a-z][a-z0-9-]*)/documents/[A-Za-z0-9_-]+(?:/[A-Za-z0-9_-]+/[A-Za-z0-9_-]+)*")
-_ENDPOINT_RE = re.compile(r"(?:[a-z0-9-]+\.)+googleapis\.com")
+# Check the region name's shape so new locational and regional Pub/Sub endpoints work too.
+# https://cloud.google.com/pubsub/docs/reference/service_apis_overview
+_REGION = r"[a-z]+(?:-[a-z]+)+[0-9]{1,2}"
+# Private Service Connect endpoint names start with a letter and take up to 20 letters and digits.
+_ENDPOINT_RE = re.compile(
+    rf"(?:pubsub|{_REGION}-pubsub|pubsub\.{_REGION}\.rep|pubsub-[a-z][a-z0-9]{{0,19}}\.p)\.googleapis\.com")
 _TARGET_RE = re.compile(r"[a-z][a-z0-9_-]{0,63}")
 
 # Hermes files its own per-platform settings in the same mapping (gateway/config_loader.py, _SHARED_KEYS, and the keys
@@ -73,7 +78,7 @@ _SHAPES = {
     "subscription": (_SUBSCRIPTION_RE, "projects/<project>/subscriptions/<name>"),
     "reply_topic": (_TOPIC_RE, "projects/<project>/topics/<name>"),
     "reply_collection": (_COLLECTION_RE, "projects/<project>/databases/<database>/documents/<collection>"),
-    "endpoint": (_ENDPOINT_RE, "a host name under googleapis.com")}
+    "endpoint": (_ENDPOINT_RE, "a global, locational, regional or Private Service Connect Pub/Sub host name")}
 
 
 def _targets(value: Any) -> Mapping[str, Target]:

@@ -184,6 +184,7 @@ class FakeGoogle:
     def reset(self):
         with self._lock:
             self.calls = []
+            self.tokens = defaultdict(list)  # audience -> tokens received, in order
             self.signers = defaultdict(list)  # account name -> the calls it signed
             self.error, self.only = "", ""
             self.denied = set()  # (resource, permission)
@@ -264,6 +265,7 @@ class FakeGoogle:
     def _enter(self, name, token, audience):
         """Count the call and say what is wrong with it: a status name, or nothing."""
         self.calls.append(name)
+        self.tokens[audience].append(token)
         try:
             kid = jwt.decode_header(token)["kid"]
             claims = jwt.decode(token, certs=self._certificates[kid], audience=audience)
@@ -413,10 +415,16 @@ class FakeGoogle:
                 token = self.headers.get("Authorization", "").removeprefix("Bearer ")
                 name = f"{unquote(url.path).removeprefix('/v1/')}/{parse_qs(url.query)['documentId'][0]}"
                 code = fake._enter("createDocument", token, "https://firestore.googleapis.com/")
+                if code == "MOVED":
+                    self.send_response(302)
+                    self.send_header("Location", "https://firestore.googleapis.com/elsewhere")
+                    self.send_header("Content-Length", "0")
+                    self.end_headers()
+                    return
                 if not code and name in fake.documents:
                     code = "ALREADY_EXISTS"
                 if code:
-                    self._json({"UNAVAILABLE": 503, "ALREADY_EXISTS": 409}.get(code, 403),
+                    self._json({"UNAUTHENTICATED": 401, "UNAVAILABLE": 503, "ALREADY_EXISTS": 409}.get(code, 403),
                                {"error": {"status": code, "message": "secret-resource-name"}})
                     return
                 fake.documents[name] = {key: _plain(value) for key, value in body["fields"].items()}

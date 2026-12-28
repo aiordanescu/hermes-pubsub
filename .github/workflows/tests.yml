@@ -50,6 +50,12 @@ jobs:
         if: matrix.part == 'adapter'
         working-directory: hermes
         run: $PYTEST -n 4 ../plugin/tests --ignore ../plugin/tests/test_gateway.py --ignore ../plugin/tests/test_emulator.py
+      - name: Host isolation with a google-auth version that looks up regional access boundaries
+        if: matrix.part == 'adapter'
+        working-directory: hermes
+        run: |
+          uv pip install google-auth==2.62.2
+          $PYTEST -n 4 ../plugin/tests/test_adapter.py -k 'host or token or redirect or signing'
       - name: The same with the oldest libraries that plugin.yaml allows
         if: matrix.part == 'adapter'
         working-directory: hermes
@@ -64,6 +70,7 @@ jobs:
         if: matrix.part == 'emulator'
         working-directory: hermes
         env: {EMULATOR_PORT: "8085"}
+        shell: bash  # with pipefail, or tee would hide a failure
         run: |
           docker run -d --name emulator -p 127.0.0.1:8085:8085 \
             gcr.io/google.com/cloudsdktool/google-cloud-cli:596.0.2-emulators \
@@ -81,7 +88,7 @@ jobs:
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with: {python-version: "3.11"}
       - name: What needs neither Hermes nor Google runs without them
-        run: uv run --frozen pytest tests/test_messages.py tests/test_store.py tests/test_settings.py
+        run: uv run --frozen pytest tests/test_messages.py tests/test_store.py tests/test_settings.py tests/test_example.py
       - name: The version is the same everywhere
         run: |
           version=$(sed -n 's/^version: //p' pubsub/plugin.yaml)

@@ -1,12 +1,14 @@
-"""Google, reached with the profile's own key and with nothing the host has.
+"""Google, reached with the profile's own key at the plugin's chosen endpoints.
 
-Google's client classes are not used, because each of them looks at the host first. PUBSUB_EMULATOR_HOST makes them drop
-the key they were given and talk unencrypted to that address, GOOGLE_CLOUD_UNIVERSE_DOMAIN and the mTLS variables change
-the endpoint, and without a key they take whatever GOOGLE_APPLICATION_CREDENTIALS or the machine offers. Their transport
-layer also writes whole messages to the debug log. So the channel is built here, to a fixed host with an explicit key,
-and only Google's message types are used on it.
+Only Google's message types go on our gRPC channel. Google's clients let the host change the address and even turn off
+authentication with PUBSUB_EMULATOR_HOST. Some versions of Google's credentials also make a separate IAM request in a
+background thread, which can use the host's login or client certificate. So we use google-auth only to sign a short-lived
+token for each service (https://google.aip.dev/auth/4111). Neither service needs a call to a token server.
 
-The key signs its own short-lived tokens (https://google.aip.dev/auth/4111), so no token server is asked either.
+Importing google.pubsub_v1 can still make google.auth.iam read gcloud's certificate_config.json (normally
+~/.config/gcloud/certificate_config.json, or a path such as the one in GOOGLE_API_CERTIFICATE_CONFIG) to choose an IAM
+address this plugin never calls. It opens neither the client certificate nor the key named there.
+
 google-cloud-pubsub is imported on first use: Hermes loads the plugin for every command, also when it is not needed.
 """
 
@@ -65,8 +67,38 @@ def read_key(secret: Optional[str]) -> dict[str, str]:
         raise ValueError(f"{KEY} has no {', '.join(missing)}")
     if key.get("universe_domain", "googleapis.com") != "googleapis.com":
         raise ValueError(f"{KEY} is for another cloud than googleapis.com")
-    # Only what signing needs. from_service_account_info() insists on a token_uri, which signing here never asks.
-    return {**{name: key[name] for name in ("client_email", "private_key", "private_key_id")}, "token_uri": "unused"}
+    return {name: key[name] for name in ("client_email", "private_key", "private_key_id")}
+
+
+class _Token:
+    """One service's bearer token. Several gRPC calls can ask for it at once."""
+
+    def __init__(self, signer: Any, email: str, audience: str):
+        self._signer, self._email, self._audience = signer, email, audience
+        self._lock = threading.Lock()
+        self._issued = 0
+        self._value = ""
+
+    def bearer(self) -> str:
+        from google.auth import jwt
+        with self._lock:
+            now = int(time.time())
+            # Leave five minutes for clock skew and renew if the clock moved backwards.
+            if self._value and self._issued <= now < self._issued + 55 * 60:
+                return self._value
+            token = jwt.encode(self._signer, {
+                "iss": self._email, "sub": self._email, "aud": self._audience, "iat": now, "exp": now + 3600})
+            self._value = "Bearer " + token.decode("ascii")
+            self._issued = now
+            return self._value
+
+    def invalidate(self) -> None:
+        with self._lock:
+            self._value = ""
+
+    def authorize(self, request: Any) -> Any:
+        request.headers["Authorization"] = self.bearer()
+        return request
 
 
 class Cloud:
@@ -74,24 +106,34 @@ class Cloud:
 
     def __init__(self, key: dict[str, str], endpoint: str):
         import grpc
-        from google.auth import jwt
-        from google.auth.transport.grpc import AuthMetadataPlugin
+        from google.auth import crypt
         from google.iam.v1 import iam_policy_pb2
         from google.protobuf import empty_pb2
         from google.pubsub_v1 import types
 
         try:
-            signer = jwt.Credentials.from_service_account_info(key, audience="https://pubsub.googleapis.com/")
+            signer = crypt.RSASigner.from_service_account_info(key)
         except Exception:  # its text could quote the key
             raise ValueError(f"{KEY} has a private_key that cannot be read") from None
-        self.types = types
-        self._key, self._iam = key, iam_policy_pb2
+        pubsub = _Token(signer, key["client_email"], "https://pubsub.googleapis.com/")
+
+        class Auth(grpc.AuthMetadataPlugin):
+            def __call__(self, context: Any, callback: Callable) -> None:
+                try:
+                    bearer = pubsub.bearer()
+                except Exception:
+                    callback((), ValueError("Could not sign the Pub/Sub token"))
+                    return
+                callback((("authorization", bearer),), None)
+
+        self.types, self._iam = types, iam_policy_pb2
+        self._firestore_token = _Token(signer, key["client_email"], f"{FIRESTORE}/")
         self._firestore: Any = None
         self._firestore_lock = threading.Lock()
         self._channel = grpc.secure_channel(
             f"{endpoint}:443",
             grpc.composite_channel_credentials(
-                grpc.ssl_channel_credentials(), grpc.metadata_call_credentials(AuthMetadataPlugin(signer, None))),
+                grpc.ssl_channel_credentials(), grpc.metadata_call_credentials(Auth())),
             # As in Google's own client: a message can be 10 MB, and a dead connection shows within a minute.
             options=(("grpc.max_receive_message_length", -1), ("grpc.keepalive_time_ms", 30_000)))
 
@@ -158,6 +200,9 @@ class Cloud:
                 f"{FIRESTORE}/v1/{quote(collection, safe='/()')}",
                 params={"documentId": name, "mask.fieldPaths": "request_id"},  # don't send the answer back to us
                 json={"fields": fields}, timeout=CALL_SECONDS, allow_redirects=False)
+            if response.status_code == 401:
+                self._firestore_token.invalidate()  # the outbox retries with a fresh token
+                raise CloudError("UNAUTHENTICATED")
         if response.status_code == 200:
             return True
         try:
@@ -170,11 +215,12 @@ class Cloud:
 
     def _firestore_session(self) -> Any:
         if self._firestore is None:
-            from google.auth import jwt
-            from google.auth.transport.requests import AuthorizedSession
-            session = AuthorizedSession(jwt.Credentials.from_service_account_info(self._key, audience=f"{FIRESTORE}/"))
-            # Without an auth of its own, requests takes one from the host's ~/.netrc and puts it over our token.
-            session.auth = lambda request: request
+            import requests
+            session = requests.Session()
+            # Without an auth of its own, requests takes one from the host's ~/.netrc.
+            session.auth = self._firestore_token.authorize
+            # And it looks there again to prepare for a redirect, also when it is told not to follow any.
+            session.get_redirect_target = lambda response: None
             self._firestore = session
         return self._firestore
 

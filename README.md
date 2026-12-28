@@ -116,7 +116,12 @@ unknown setting is an error, so a typo can't switch off a limit without a word.
 | `max_waiting` | `100` | Messages kept here before they run (1-1000); the rest waits at Google |
 | `max_text_chars` | `32000` | Longer requests are `malformed` (up to 1,000,000) |
 | `max_reply_chars` | `60000` | Longer answers are cut at a sentence end (up to 250,000) |
-| `endpoint` | `pubsub.googleapis.com` | A regional endpoint, such as `us-east1-pubsub.googleapis.com` |
+| `endpoint` | `pubsub.googleapis.com` | Pub/Sub host name only. See the four forms below. |
+
+Use the global default, a [locational or regional endpoint](https://cloud.google.com/pubsub/docs/reference/service_apis_overview)
+such as `us-east1-pubsub.googleapis.com` or `pubsub.us-east1.rep.googleapis.com`, or a
+[Private Service Connect endpoint](https://cloud.google.com/vpc/docs/configure-private-service-connect-apis)
+such as `pubsub-vpc1.p.googleapis.com`. Use the DNS name without a scheme, port or path.
 
 With no reply target the plugin is one-way: the agent acts and nothing is sent back.
 
@@ -209,7 +214,10 @@ gcloud pubsub subscriptions create kitchen-answers --topic hermes-replies \
 In Firestore these are the fields of the document, plus a timestamp `ttl` (`completed_at` plus the lifetime). Google deletes expired
 documents up to a day late.
 
-[examples/ask.py](examples/ask.py) asks a question and waits for the answer, with either of the two.
+[examples/ask.py](examples/ask.py) asks a question and waits for the answer, with either of the two. It needs only Python and an
+access token that you give it. Its timeout includes setup. If time runs out before it sends the question, it stops.
+If publishing is uncertain or the reply times out, it tries to cancel the question and reports any failure.
+Cleanup can take longer.
 
 `status` is `ok`, `expired` or `error`. When it isn't `ok`, `text` is empty and `error` is
 `{"code": "...", "message": "..."}` with a fixed message:
@@ -332,10 +340,15 @@ nothing; the agent is told so.
 `GOOGLE_APPLICATION_CREDENTIALS`, a `gcloud` login or a metadata server. Without its own key it refuses to connect and to send.
 Only a service account key is accepted, because other Google credential files can name commands to run and addresses to ask.
 
-**It only talks to Google.** The address is fixed to `pubsub.googleapis.com` (or the regional `endpoint` you set) and
-`firestore.googleapis.com`. Google's own client library follows variables such as `PUBSUB_EMULATOR_HOST`, which makes it drop the
-key and send everything unencrypted to another address, so the plugin doesn't use its clients. The tests set all of these on
-purpose. A proxy from `https_proxy` is respected; the connection through it stays encrypted end to end.
+The plugin uses `google-auth` only to sign a separate one-hour token for each service. It contacts no token server
+or IAM endpoint and takes no login from `~/.netrc`. Importing the Pub/Sub message types can still make Google's library read
+`~/.config/gcloud/certificate_config.json` (or the path set through `GOOGLE_API_CERTIFICATE_CONFIG` or gcloud) to choose
+an unused IAM address. It opens neither the client certificate nor the key named there.
+
+**Network.** The plugin connects to `pubsub.googleapis.com` or the locational, regional or Private Service Connect
+Pub/Sub host in [the settings](#configuration). Only Firestore replies go to `firestore.googleapis.com`. The plugin
+opens its own encrypted channel so `PUBSUB_EMULATOR_HOST` cannot redirect it or disable authentication.
+The machine's proxies, CA bundles and TLS key logging settings still apply.
 
 The plugin logs ids, sender labels and lengths, never message text. Hermes itself logs the start of each message at INFO, as it does
 for every platform. `requests.db` holds an answer only until it is delivered.
@@ -343,7 +356,7 @@ for every platform. `requests.db` holds an answer only until it is delivered.
 ## Tests
 
 No test can reach Google: Pub/Sub and Firestore are [stand-ins](tests/fake_google.py) on `127.0.0.1`, with throwaway keys.
-The plugin has no test mode; it connects to `pubsub.googleapis.com` as always, through a proxy that leads there.
+The plugin uses its usual Google host names through a local proxy that leads to the stand-ins.
 
 ```sh
 uv run pytest
