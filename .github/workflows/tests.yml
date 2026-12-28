@@ -33,11 +33,11 @@ jobs:
     env:
       HERMES_HOME: ${{ github.workspace }}/hermes-home
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: {path: plugin, persist-credentials: false}
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: {repository: NousResearch/hermes-agent, ref: "${{ matrix.hermes }}", path: hermes, persist-credentials: false}
-      - uses: astral-sh/setup-uv@v10
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with: {python-version: "${{ matrix.python }}", enable-cache: true, cache-dependency-glob: hermes/uv.lock}
       - name: Install Hermes
         working-directory: hermes
@@ -72,9 +72,9 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: {fetch-depth: 0, persist-credentials: false}
-      - uses: astral-sh/setup-uv@v10
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with: {python-version: "3.13"}
       - name: What needs neither Hermes nor Google runs without them
         run: uv run --frozen pytest tests/test_messages.py tests/test_store.py tests/test_settings.py
