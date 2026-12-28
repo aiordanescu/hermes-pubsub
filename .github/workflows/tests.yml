@@ -1,0 +1,92 @@
+name: tests
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  PYTEST: .venv/bin/python -m pytest -p no:cacheprovider --dist worksteal
+
+jobs:
+  hermes:
+    name: Hermes ${{ matrix.hermes }}, Python ${{ matrix.python }}, ${{ matrix.part }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        # The oldest version the plugin claims, and the newest.
+        hermes: [v1.1.0, v1.1.2]
+        part: [adapter, gateway, emulator]
+        include:
+          - {hermes: v1.1.0, python: "3.11"}
+          - {hermes: v1.1.2, python: "3.14"}
+    env:
+      HERMES_HOME: ${{ github.workspace }}/hermes-home
+    steps:
+      - uses: actions/checkout@v7
+        with: {path: plugin, persist-credentials: false}
+      - uses: actions/checkout@v7
+        with: {repository: NousResearch/hermes-agent, ref: "${{ matrix.hermes }}", path: hermes, persist-credentials: false}
+      - uses: astral-sh/setup-uv@v10
+        with: {python-version: "${{ matrix.python }}", enable-cache: true, cache-dependency-glob: hermes/uv.lock}
+      - name: Install Hermes
+        working-directory: hermes
+        run: |
+          uv sync --frozen --python ${{ matrix.python }} --extra google-chat
+          uv pip install pytest pytest-xdist
+      - name: Validate the plugin
+        if: matrix.part == 'adapter'
+        working-directory: hermes
+        run: .venv/bin/python -m hermes_cli.main plugins validate --require-sdk ../plugin/pubsub
+      - name: Messages, store, settings and adapter
+        if: matrix.part == 'adapter'
+        working-directory: hermes
+        run: $PYTEST -n 4 ../plugin/tests --ignore ../plugin/tests/test_gateway.py --ignore ../plugin/tests/test_emulator.py
+      - name: Real gateway processes
+        if: matrix.part == 'gateway'
+        working-directory: hermes
+        run: $PYTEST -n 4 ../plugin/tests/test_gateway.py
+      - name: Google's Pub/Sub emulator
+        if: matrix.part == 'emulator'
+        working-directory: hermes
+        env: {EMULATOR_PORT: "8085"}
+        run: |
+          docker run -d --name emulator -p 127.0.0.1:8085:8085 \
+            gcr.io/google.com/cloudsdktool/google-cloud-cli:596.0.2-emulators \
+            gcloud beta emulators pubsub start --project test-project --host-port 0.0.0.0:8085
+          timeout 60 sh -c 'until docker logs emulator 2>&1 | grep -q "Server started"; do sleep 1; done'
+          $PYTEST -n 4 ../plugin/tests/test_emulator.py -rs | tee result
+          ! grep -q skipped result
+
+  repository:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+        with: {fetch-depth: 0, persist-credentials: false}
+      - uses: astral-sh/setup-uv@v10
+        with: {python-version: "3.13"}
+      - name: What needs neither Hermes nor Google runs without them
+        run: uv run --frozen pytest tests/test_messages.py tests/test_store.py tests/test_settings.py
+      - name: The version is the same everywhere
+        run: |
+          version=$(sed -n 's/^version: //p' pubsub/plugin.yaml)
+          grep -qx "version = \"$version\"" pyproject.toml
+          case "$GITHUB_REF" in refs/tags/*) test "$GITHUB_REF_NAME" = "v$version";; esac
+      - name: No private address in the history
+        run: |
+          ! git log --format='%ae%n%ce' | sort -u | grep -v '@users\.noreply\.github\.com$' | grep -vx 'noreply@github.com'
+      - name: No wording for one use, and nothing of anybody's Google account
+        run: |
+          ! grep -rniE 'alexa|echo show|read aloud|spoken|voice style|voice_style' pubsub
+          ! grep -rnE 'projects/[a-z]' pubsub --include='*.py'

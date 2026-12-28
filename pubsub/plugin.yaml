@@ -1,0 +1,38 @@
+name: pubsub-platform
+label: Google Cloud Pub/Sub
+kind: platform
+version: 0.1.0
+requires_hermes: ">=1.1.0"
+description: >
+  Google Cloud Pub/Sub gateway adapter for Hermes Agent.
+  Reads one subscription, runs each message as an agent turn and, when a reply
+  target is set, writes one outcome per request to a reply topic or a Firestore
+  collection. The agent can also publish messages of its own to topics you name.
+  Only outbound connections are made.
+author: aiordanescu
+# Installed by `hermes plugins enable`, not by a gateway start.
+python_dependencies:
+  - "google-cloud-pubsub>=2.44,<3"
+  - "google-auth>=2.63,<3"
+  - "requests>=2.31,<3"
+provides_hooks:
+  - on_session_end
+  - post_llm_call
+  - pre_llm_call
+requires_env:
+  - name: PUBSUB_SERVICE_ACCOUNT_JSON
+    description: "The service account key itself, as JSON on one line, not a path. Google credentials of the host are never used"
+    prompt: "Service account key (JSON on one line)"
+    password: true
+optional_env:
+  - name: PUBSUB_ALLOWED_USERS
+    description: "Names of the subscriptions allowed to talk to the agent (comma-separated)"
+    prompt: "Allowed subscription names"
+    password: false
+  - name: PUBSUB_ALLOW_ALL_USERS
+    description: "Allow any configured subscription (disables the allowlist)"
+    prompt: "Allow all subscriptions? (true/false)"
+    password: false
+  - name: GATEWAY_PROXY_URL
+    description: "Hermes' own setting, only read: Pub/Sub refuses to start in gateway proxy mode"
+    password: false

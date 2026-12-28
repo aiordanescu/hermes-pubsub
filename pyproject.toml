@@ -1,0 +1,19 @@
+[project]
+name = "hermes-pubsub"
+version = "0.1.0"
+description = "Google Cloud Pub/Sub platform plugin for Hermes Agent"
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.11"
+dependencies = ["google-cloud-pubsub>=2.44,<3", "google-auth>=2.63,<3", "requests>=2.31,<3"]
+
+[dependency-groups]
+dev = ["pytest>=8", "pytest-xdist>=3", "cryptography>=42"]
+
+# The plugin is the pubsub/ folder, copied into <HERMES_HOME>/plugins; nothing is built from this file.
+[tool.uv]
+package = false
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra"
