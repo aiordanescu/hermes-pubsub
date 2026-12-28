@@ -18,7 +18,7 @@ env:
 
 jobs:
   hermes:
-    name: Hermes ${{ matrix.hermes }}, Python ${{ matrix.python }}, ${{ matrix.part }}
+    name: Hermes ${{ matrix.hermes }}, ${{ matrix.part }}
     runs-on: ubuntu-latest
     timeout-minutes: 15
     strategy:
@@ -27,9 +27,6 @@ jobs:
         # The oldest version the plugin claims, and the newest.
         hermes: [v1.1.0, v1.1.2]
         part: [adapter, gateway, emulator]
-        include:
-          - {hermes: v1.1.0, python: "3.11"}
-          - {hermes: v1.1.2, python: "3.14"}
     env:
       HERMES_HOME: ${{ github.workspace }}/hermes-home
     steps:
@@ -38,11 +35,11 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: {repository: NousResearch/hermes-agent, ref: "${{ matrix.hermes }}", path: hermes, persist-credentials: false}
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
-        with: {python-version: "${{ matrix.python }}", enable-cache: true, cache-dependency-glob: hermes/uv.lock}
+        with: {python-version: "3.14", enable-cache: true, cache-dependency-glob: hermes/uv.lock}
       - name: Install Hermes
         working-directory: hermes
         run: |
-          uv sync --frozen --python ${{ matrix.python }} --extra google-chat
+          uv sync --frozen --extra google-chat
           uv pip install pytest pytest-xdist
       - name: Validate the plugin
         if: matrix.part == 'adapter'
@@ -52,6 +49,12 @@ jobs:
         if: matrix.part == 'adapter'
         working-directory: hermes
         run: $PYTEST -n 4 ../plugin/tests --ignore ../plugin/tests/test_gateway.py --ignore ../plugin/tests/test_emulator.py
+      - name: The same with the oldest libraries that plugin.yaml allows
+        if: matrix.part == 'adapter'
+        working-directory: hermes
+        run: |
+          uv pip install google-cloud-pubsub==2.28.0 google-auth==2.35.0
+          $PYTEST -n 4 ../plugin/tests --ignore ../plugin/tests/test_gateway.py --ignore ../plugin/tests/test_emulator.py
       - name: Real gateway processes
         if: matrix.part == 'gateway'
         working-directory: hermes
@@ -75,7 +78,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with: {fetch-depth: 0, persist-credentials: false}
       - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
-        with: {python-version: "3.13"}
+        with: {python-version: "3.11"}
       - name: What needs neither Hermes nor Google runs without them
         run: uv run --frozen pytest tests/test_messages.py tests/test_store.py tests/test_settings.py
       - name: The version is the same everywhere
